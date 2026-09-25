@@ -1,6 +1,47 @@
-# Cider Terminal Lyrics v2.2
+# Cider Terminal Lyrics v2.4
 
-## v2.2 highlights
+## v2.4 larger inactive lyrics + vertical scale morph
+
+- Gray previous/upcoming lyrics are easier to read by default: they can be bold and use configurable extra letter spacing without changing terminal font settings.
+- `slide_up` and `slide_down` now morph from the small inactive gray lyric into the large white focus lyric instead of moving an already-full-size block.
+- The vertical morph uses fractional-cell interpolation and the existing motion-blur path, so the text grows and slides at the same time.
+- All new settings are live-reloadable.
+
+Recommended defaults:
+
+```ini
+# (true,false; makes inactive gray lyrics heavier/easier to read)
+context_bold=true
+
+# (0-3 terminal cells; 1 makes inactive lyrics slightly larger/wider)
+context_letter_spacing=1
+
+# (true,false; only slide_up/slide_down)
+vertical_slide_morph=true
+
+# (0.15-0.95)
+vertical_slide_start_scale=0.38
+
+# (0.05-1.0)
+vertical_slide_source_alpha=0.82
+
+# (0-8 rows)
+vertical_slide_source_gap=1
+```
+
+For the new effect, try:
+
+```ini
+line_transition_style=slide_up
+line_transition_seconds=0.42
+line_transition_easing=ease_in_out_cubic
+transition_motion_blur=true
+vertical_slide_morph=true
+```
+
+Cross-platform C++17 terminal lyrics for Cider on Windows, macOS and Linux.
+
+## Transition and sync options
 
 ### More line-switch animations
 

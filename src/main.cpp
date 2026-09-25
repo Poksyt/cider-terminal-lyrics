@@ -142,6 +142,10 @@ struct Config {
     double transition_soft_edge_cells = 2.5;
     bool transition_motion_blur = true;
     double transition_motion_blur_strength = 0.42;
+    bool vertical_slide_morph = true; // slide_up/down grows from inactive gray text into the large focus lyric
+    double vertical_slide_start_scale = 0.38;
+    double vertical_slide_source_alpha = 0.82;
+    int vertical_slide_source_gap = 1;
 
     // Playback synchronization runs independently from rendering.
     // sync_poll_ms is the actual phase-lock cadence; playback_poll_ms remains
@@ -247,6 +251,9 @@ void clamp_config(Config& c) {
     if (!transition_easings.count(c.line_transition_easing)) c.line_transition_easing = "ease_in_out_cubic";
     c.transition_soft_edge_cells = std::clamp(c.transition_soft_edge_cells, 0.0, 12.0);
     c.transition_motion_blur_strength = std::clamp(c.transition_motion_blur_strength, 0.0, 1.0);
+    c.vertical_slide_start_scale = std::clamp(c.vertical_slide_start_scale, 0.15, 0.95);
+    c.vertical_slide_source_alpha = std::clamp(c.vertical_slide_source_alpha, 0.05, 1.0);
+    c.vertical_slide_source_gap = std::clamp(c.vertical_slide_source_gap, 0, 8);
     c.color_steps = std::clamp(c.color_steps, 8, 64);
     c.resize_poll_ms = std::clamp(c.resize_poll_ms, 100, 2000);
     c.config_reload_ms = std::clamp(c.config_reload_ms, 50, 5000);
@@ -303,7 +310,7 @@ void save_config(const Config& c, const std::filesystem::path& path) {
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f) return;
 
-    f << "# Cider Terminal Lyrics v2.2 configuration\n"
+    f << "# Cider Terminal Lyrics v2.4 configuration\n"
          "# This file is live-reloaded while the app is running.\n"
          "# Edit + save it; most changes appear within config_reload_ms.\n"
          "# Every setting below documents its accepted values/range.\n\n"
@@ -429,7 +436,15 @@ void save_config(const Config& c, const std::filesystem::path& path) {
          "# (true,false)\n"
          "transition_motion_blur=" << (c.transition_motion_blur ? "true" : "false") << "\n"
          "# (0.0-1.0)\n"
-         "transition_motion_blur_strength=" << c.transition_motion_blur_strength << "\n\n"
+         "transition_motion_blur_strength=" << c.transition_motion_blur_strength << "\n"
+         "# (true,false; only slide_up/slide_down: morph inactive gray text into the large active lyric)\n"
+         "vertical_slide_morph=" << (c.vertical_slide_morph ? "true" : "false") << "\n"
+         "# (0.15-0.95; starting size of the large lyric during the vertical morph)\n"
+         "vertical_slide_start_scale=" << c.vertical_slide_start_scale << "\n"
+         "# (0.05-1.0; brightness of the small inactive text at the start of the morph)\n"
+         "vertical_slide_source_alpha=" << c.vertical_slide_source_alpha << "\n"
+         "# (0-8 rows; extra starting gap from the focused block)\n"
+         "vertical_slide_source_gap=" << c.vertical_slide_source_gap << "\n\n"
 
          "# Role-specific RGB lyric colours\n"
          "# (0-255)\nfocus_r=" << c.focus_r << "\n# (0-255)\nfocus_g=" << c.focus_g << "\n# (0-255)\nfocus_b=" << c.focus_b << "\n"
@@ -555,6 +570,10 @@ Config load_config(const std::filesystem::path& path, bool create_if_missing = t
             else if (key == "transition_soft_edge_cells") c.transition_soft_edge_cells = std::stod(value);
             else if (key == "transition_motion_blur") c.transition_motion_blur = parse_bool_text(value, c.transition_motion_blur);
             else if (key == "transition_motion_blur_strength") c.transition_motion_blur_strength = std::stod(value);
+            else if (key == "vertical_slide_morph") c.vertical_slide_morph = parse_bool_text(value, c.vertical_slide_morph);
+            else if (key == "vertical_slide_start_scale") c.vertical_slide_start_scale = std::stod(value);
+            else if (key == "vertical_slide_source_alpha") c.vertical_slide_source_alpha = std::stod(value);
+            else if (key == "vertical_slide_source_gap") c.vertical_slide_source_gap = std::stoi(value);
             else if (key == "sync_poll_ms") c.sync_poll_ms = std::stoi(value);
             else if (key == "sync_deadzone_ms") c.sync_deadzone_ms = std::stoi(value);
             else if (key == "sync_seek_threshold_ms") c.sync_seek_threshold_ms = std::stoi(value);
@@ -2202,11 +2221,34 @@ int draw_big_focus(Screen& screen, int top, const LyricLine& line, double t, con
     // block across neighbouring cells, which removes the harsh one-cell stepping that
     // terminals normally produce at 60 FPS.
     double slide_dx = 0.0, slide_dy = 0.0;
+    double morph_scale = 1.0;
+    const bool vertical_morph = config.vertical_slide_morph &&
+        (style_name == "slide_up" || style_name == "slide_down") && tr < 0.999;
+    const double box_center_x = (box_left + box_right) * 0.5;
+    const double box_center_y = (box_top + box_bottom) * 0.5;
     if (tr < 0.999) {
         const double remaining = 1.0 - tr;
-        if (style_name == "slide_up") slide_dy = (config.line_transition_rows + 4) * remaining;
-        else if (style_name == "slide_down") slide_dy = -(config.line_transition_rows + 4) * remaining;
-        else if (style_name == "slide_left") slide_dx = (config.line_transition_columns + 8) * remaining;
+        if (vertical_morph) {
+            const double inactive_center = style_name == "slide_up"
+                ? static_cast<double>(box_bottom + config.context_focus_gap + config.vertical_slide_source_gap + 1)
+                : static_cast<double>(box_top - config.context_focus_gap - config.vertical_slide_source_gap - 1);
+            slide_dy = (inactive_center - box_center_y) * remaining;
+            morph_scale = config.vertical_slide_start_scale +
+                (1.0 - config.vertical_slide_start_scale) * tr;
+
+            // Preserve the visual continuity of the gray inactive lyric: it starts at the
+            // context-sized row, follows the same eased motion toward the focus anchor, and
+            // fades out while the large block lyric expands/fades in over it.
+            const double source_row = inactive_center + (box_center_y - inactive_center) * tr;
+            const double source_fade = config.vertical_slide_source_alpha *
+                (1.0 - smootherstep(std::clamp(tr / 0.72, 0.0, 1.0)));
+            draw_centered_row(screen, static_cast<int>(std::lround(source_row)), line.text,
+                              source_fade, ColorRole::Context, config);
+        } else {
+            if (style_name == "slide_up") slide_dy = (config.line_transition_rows + 4) * remaining;
+            else if (style_name == "slide_down") slide_dy = -(config.line_transition_rows + 4) * remaining;
+        }
+        if (style_name == "slide_left") slide_dx = (config.line_transition_columns + 8) * remaining;
         else if (style_name == "slide_right") slide_dx = -(config.line_transition_columns + 8) * remaining;
     }
 
@@ -2224,7 +2266,10 @@ int draw_big_focus(Screen& screen, int top, const LyricLine& line, double t, con
                 style_name == "slide_up" || style_name == "slide_down" || style_name == "dissolve" ||
                 style_name == "ripple" || style_name == "curtain") {
                 // Keep the transition soft rather than suddenly popping the revealed pixels to full brightness.
-                alpha *= 0.40 + 0.60 * std::clamp(tr * 1.35, 0.0, 1.0);
+                if (vertical_morph)
+                    alpha *= 0.18 + 0.82 * smootherstep(tr);
+                else
+                    alpha *= 0.40 + 0.60 * std::clamp(tr * 1.35, 0.0, 1.0);
             }
             const int gx = left + static_cast<int>(gi) * cell_w;
             for (int py = 0; py < 5; ++py) {
@@ -2239,8 +2284,8 @@ int draw_big_focus(Screen& screen, int top, const LyricLine& line, double t, con
                                 box_left, box_right, config.transition_soft_edge_cells);
                             if (mask_alpha < 0.01) continue;
 
-                            const double tx = final_col + slide_dx;
-                            const double ty = final_row + slide_dy;
+                            const double tx = box_center_x + (final_col - box_center_x) * morph_scale + slide_dx;
+                            const double ty = box_center_y + (final_row - box_center_y) * morph_scale + slide_dy;
                             const bool sliding = style_name == "slide_left" || style_name == "slide_right" ||
                                                  style_name == "slide_up" || style_name == "slide_down";
                             if (!sliding || !config.transition_motion_blur) {
