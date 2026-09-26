@@ -1,4 +1,4 @@
-# Cider Terminal Lyrics 2.7
+# Cider Terminal Lyrics 3.0
 
 Terminal lyrics for Cider with word timing, overlapping vocal layers, configurable big fonts, and live configuration.
 
@@ -83,6 +83,28 @@ track_change_sync_seconds=1.6
 The renderer advances between samples and accepts slow responses. `sync_max_rtt_ms` remains a legacy compatibility setting; it does not reject clock observations. `sync_resync_on_state_change` is retained for compatibility; state changes always re-anchor. A known constant lyric-provider offset can be adjusted with `sync_offset_ms`; positive values display lyrics earlier.
 
 If both Cider endpoints report stale time or an incorrect state, or the lyric provider supplies inaccurate timestamps, exact audio alignment cannot be inferred by the client. The program does not control playback to work around that condition.
+
+## Song transitions
+
+When the track changes, the entire previous viewport animates out. The display stays quiet while new lyrics load; the new viewport animates in after lyrics arrive. The transition uses wall-clock time, so delayed lyric fetching does not consume the entrance animation. A second skip during an unfinished transition starts again from the currently displayed frame. The animation also adapts if the terminal is resized.
+
+```ini
+song_transition_style=match
+song_transition_seconds=0.70
+```
+
+`match` (the default) uses `line_transition_style` for the whole window. With the default `line_transition_style=burst`, it becomes an explosion across the viewport. You can instead choose `none`, `fade`, `explode`, `grow`, `swipe_left`, `swipe_right`, `slide_left`, `slide_right`, `slide_up`, `slide_down`, `dissolve`, `ripple`, or `curtain`. The duration covers both exit and entrance; each takes half. The active lyrics continue to use their own existing animation. Live config reload applies to the next transition.
+
+## Whole-window song transitions
+
+On a confirmed skip or automatic song change, a cover effect hides the old viewport completely. At the end of a track, it starts covering during the last half of the configured transition duration. If Cider resets the playback clock before the cover finishes, the old frame is hidden immediately so its first lyric line cannot flash at the top. The display stays covered while new lyrics load, showing an animated “Loading lyrics” message with moving dots, then uncovers the new frame. The two song frames are never drawn together. A temporary old lyric response from Cider's warm cache is held for up to two seconds while fresh lyrics arrive. A brief fetch error on the same track keeps the lyrics already shown. If loading returns a persistent error, the message appears after a short delay.
+
+```ini
+song_transition_style=match
+song_transition_seconds=0.70
+```
+
+`match` uses `line_transition_style` across the entire window. The default line `burst` becomes a window explosion. You can select `none`, `fade`, `explode`, `grow`, `swipe_left`, `swipe_right`, `slide_left`, `slide_right`, `slide_up`, `slide_down`, `dissolve`, `ripple`, or `curtain` independently. The time setting covers cover and uncover together. `fade` dims to a clear screen and brightens the new lyrics; directional styles cover cells in a sweep, and `explode` uses a radial mask. Lyric glyphs stay in their cells during the cover, avoiding scattered remnants. If lyric loading is slow, uncover waits and still plays at full length when the new content is ready. One transient empty track response or a single inconsistent new metadata observation does not trigger an animation. Repeated skips and terminal resize during a transition are supported. Animations require an ANSI capable terminal.
 
 ## Layer animation
 
