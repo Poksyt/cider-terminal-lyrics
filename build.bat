@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-echo [Cider Terminal Lyrics v2.3] Configuring Release build...
+echo [Cider Terminal Lyrics v2.7] Configuring Release build...
 where cmake >nul 2>nul
 if errorlevel 1 (
     echo ERROR: CMake was not found in PATH.
@@ -13,7 +13,7 @@ if errorlevel 1 (
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 if errorlevel 1 exit /b 1
 
-echo [Cider Terminal Lyrics v2.3] Clean rebuild...
+echo [Cider Terminal Lyrics v2.7] Clean rebuild...
 cmake --build build --config Release --clean-first
 if errorlevel 1 exit /b 1
 
