@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
@@ -213,6 +214,9 @@ struct Playback {
     std::string artist;
     std::string album;
     double observation_rtt = -1.0;
+    double metadata_current = -1.0;
+    Clock::time_point observed_at{};
+    bool transition_pending = false;
     double current = 0.0;
     double duration = 0.0;
     double rate = 1.0;
@@ -226,12 +230,14 @@ struct SharedRuntime {
     double clock_correction = 0.0;
     double last_raw_position = -1.0;
     std::shared_ptr<const Lyrics> lyrics;
+    std::vector<std::pair<std::string,std::shared_ptr<const Lyrics>>> lyrics_cache;
     std::string previous_lyrics_id;
     std::string previous_lyrics_signature;
     std::string status = "Waiting for a song…";
     std::string track_key;
     std::string pending_track_key;
     int pending_track_samples = 0;
+    std::optional<Clock::time_point> pending_restart;
     std::uint64_t track_generation = 0;
     Clock::time_point last_track_change = Clock::now() - std::chrono::hours(1);
 };
@@ -245,7 +251,7 @@ void clamp_config(Config& c);
 void save_config(const Config& c,const std::filesystem::path& path);
 Config load_config(const std::filesystem::path& path,bool create_if_missing = true);
 void set_api_endpoint(const Config& c);
-std::optional<HttpResponse> http_request(const std::string& method,const std::string& path,const std::string& token = {},const std::string& body = {},int timeout_ms = -1);
+std::optional<HttpResponse> http_request(const std::string& method,const std::string& path,const std::string& token = {},const std::string& body = {},int timeout_ms = -1,const std::function<bool()>& cancelled = {});
 std::string endpoint_label();
 std::string api_error_message(const HttpResponse& r);
 std::optional<std::string> ensure_token(Config& config,const std::filesystem::path& path);
@@ -421,7 +427,7 @@ void save_config(const Config& c,const std::filesystem::path& path) {
     if(path.has_parent_path()) std::filesystem::create_directories(path.parent_path(),ec);
     std::ofstream f(path,std::ios::binary | std::ios::trunc);
     if(!f) return;
-    f << "# Cider Terminal Lyrics v3.0 configuration\n" "# This file is live-reloaded while the app is running.\n" "# Edit + save it; most changes appear within config_reload_ms.\n" "# Every setting below documents its accepted values/range.\n\n" "# (string; Cider token with playback + lyrics scopes, blank = authorize automatically)\n" "apptoken=" << c.apptoken << "\n" "# (true,false)\n" "auto_authorize=" << (c.auto_authorize ? "true" : "false") << "\n\n" "# Cider API connection\n" "# (hostname or IP)\n" "api_host=" << c.api_host << "\n" "# (1-65535)\n" "api_port=" << c.api_port << "\n" "# (500-30000)\n" "connect_timeout_ms=" << c.connect_timeout_ms << "\n\n" "# Live config reload\n" "# (50-5000)\n" "config_reload_ms=" << c.config_reload_ms << "\n\n" "# Renderer\n" "# (30-144)\n" "fps=" << c.fps << "\n" "# (0.03-2.0)\n" "fade_seconds=" << c.fade_seconds << "\n" "# (0.02-0.6)\n" "letter_fade_seconds=" << c.letter_fade_seconds << "\n" "# (true,false)\n" "bold_text=" << (c.bold_text ? "true" : "false") << "\n" "# (true,false)\n" "letter_by_letter=" << (c.letter_by_letter ? "true" : "false") << "\n" "# (true,false)\n" "synchronized_output=" << (c.synchronized_output ? "true" : "false") << "\n" "# (8-64)\n" "color_steps=" << c.color_steps << "\n" "# (100-2000; legacy, viewport is sampled every frame)\n" "resize_poll_ms=" << c.resize_poll_ms << "\n\n" "# Main active lyric\n" "# (true,false)\n" "big_font=" << (c.big_font ? "true" : "false") << "\n" "# (0.1-3.0)\n" "big_font_scale=" << c.big_font_scale << "\n" "# (true,false; shrink to fit terminal before using normal text)\n" "big_font_auto_fit=" << (c.big_font_auto_fit ? "true" : "false") << "\n" "# (3x5,5x7)\n" "big_font_style=" << c.big_font_style << "\n" "# (0 or 0.1-3.0; 0 inherits big_font_scale)\n" "big_font_width_scale=" << c.big_font_width_scale << "\n" "big_font_height_scale=" << c.big_font_height_scale << "\n" "# (0-4; unscaled cells)\n" "big_font_letter_spacing=" << c.big_font_letter_spacing << "\n" "# (0-4; terminal rows)\n" "big_font_line_gap=" << c.big_font_line_gap << "\n" "# (true,false)\n" "lock_focus_center=" << (c.lock_focus_center ? "true" : "false") << "\n" "# (0.02-0.95)\n" "focus_dim_alpha=" << c.focus_dim_alpha << "\n" "# (0-24)\n" "horizontal_padding=" << c.horizontal_padding << "\n\n" "# Gray/history/future context\n" "# (true,false)\n" "context_auto=" << (c.context_auto ? "true" : "false") << "\n" "# (0-100; used when context_auto=false)\n" "context_before=" << c.context_before << "\n" "# (0-100; used when context_auto=false)\n" "context_after=" << c.context_after << "\n" "# (0-500; 0 = terminal-height limit only)\n" "context_max_lines=" << c.context_max_lines << "\n" "# (0-12)\n" "context_edge_margin=" << c.context_edge_margin << "\n" "# (0-8)\n" "context_focus_gap=" << c.context_focus_gap << "\n" "# (0.05-1.0)\n" "context_alpha=" << c.context_alpha << "\n" "# (packed,spread)\n" "context_layout=" << c.context_layout << "\n" "# (true,false; legacy compatibility only)\n" "context_spread=" << (c.context_spread ? "true" : "false") << "\n" "# (true,false)\n" "show_previous=" << (c.show_previous ? "true" : "false") << "\n" "# (true,false)\n" "show_next=" << (c.show_next ? "true" : "false") << "\n" "# (1-6)\n" "line_spacing=" << c.line_spacing << "\n\n" "# Concurrent/background/duet vocals\n" "# (true,false)\n" "multilayer_lyrics=" << (c.multilayer_lyrics ? "true" : "false") << "\n" "# (true,false)\n" "multilayer_auto_fit=" << (c.multilayer_auto_fit ? "true" : "false") << "\n" "# (0-24; only used when multilayer_auto_fit=false)\n" "max_active_layers=" << c.max_active_layers << "\n" "# (0.05-0.95)\n" "layer_alpha=" << c.layer_alpha << "\n" "# (0.10-1.0)\n" "concurrent_alpha=" << c.concurrent_alpha << "\n" "# (0-6)\n" "active_layer_gap=" << c.active_layer_gap << "\n" "# (0-4)\n" "active_layer_spacing=" << c.active_layer_spacing << "\n\n" "# Instrumental / waiting animation\n" "# (true,false)\n" "waiting_animation=" << (c.waiting_animation ? "true" : "false") << "\n" "# (0.2-8.0 seconds)\n" "waiting_min_gap=" << c.waiting_min_gap << "\n" "# (0.25-3.0 seconds)\n" "waiting_dot_period=" << c.waiting_dot_period << "\n" "# (0-4 rows)\n" "waiting_bounce_rows=" << c.waiting_bounce_rows << "\n" "# (0.08-1.5 seconds)\n" "waiting_explode_seconds=" << c.waiting_explode_seconds << "\n" "# (2-40 columns)\n" "waiting_explode_columns=" << c.waiting_explode_columns << "\n\n" "# Whole-window song-change animation\n" "# (match,none,fade,explode,grow,swipe_left,swipe_right,slide_left,slide_right,slide_up,slide_down,dissolve,ripple,curtain)\n" "song_transition_style=" << c.song_transition_style << "\n" "# (0.14-2.5 seconds; half for fade-out and half for fade-in)\n" "song_transition_seconds=" << c.song_transition_seconds << "\n\n" "# Normal line-change animation\n" "# (none,burst,wave,grow,swipe_left,swipe_right,slide_left,slide_right,slide_up,slide_down,dissolve,ripple,curtain)\n" "line_transition_style=" << c.line_transition_style << "\n" "# (0.08-1.5 seconds)\n" "line_transition_seconds=" << c.line_transition_seconds << "\n" "# (2-80 columns)\n" "line_transition_columns=" << c.line_transition_columns << "\n" "# (0-10 rows)\n" "line_transition_rows=" << c.line_transition_rows << "\n" "# (4-64 particles)\n" "line_transition_particles=" << c.line_transition_particles << "\n" "# (linear,smoothstep,smootherstep,ease_out_cubic,ease_in_out_cubic,ease_out_quint)\n" "line_transition_easing=" << c.line_transition_easing << "\n" "# (0.0-12.0 terminal cells; 0 = hard edge)\n" "transition_soft_edge_cells=" << c.transition_soft_edge_cells << "\n" "# (true,false)\n" "transition_motion_blur=" << (c.transition_motion_blur ? "true" : "false") << "\n" "# (0.0-1.0)\n" "transition_motion_blur_strength=" << c.transition_motion_blur_strength << "\n" "# (true,false; only slide_up/slide_down: morph inactive gray text into the large active lyric)\n" "vertical_slide_morph=" << (c.vertical_slide_morph ? "true" : "false") << "\n" "# (0.15-0.95; starting size of the large lyric during the vertical morph)\n" "vertical_slide_start_scale=" << c.vertical_slide_start_scale << "\n" "# (0.05-1.0; brightness of the small inactive text at the start of the morph)\n" "vertical_slide_source_alpha=" << c.vertical_slide_source_alpha << "\n" "# (0-8 rows; extra starting gap from the focused block)\n" "vertical_slide_source_gap=" << c.vertical_slide_source_gap << "\n\n" "# Role-specific RGB lyric colours\n" "# (0-255)\nfocus_r=" << c.focus_r << "\n# (0-255)\nfocus_g=" << c.focus_g << "\n# (0-255)\nfocus_b=" << c.focus_b << "\n" "# (0-255)\ncontext_r=" << c.context_r << "\n# (0-255)\ncontext_g=" << c.context_g << "\n# (0-255)\ncontext_b=" << c.context_b << "\n" "# (0-255)\nconcurrent_r=" << c.concurrent_r << "\n# (0-255)\nconcurrent_g=" << c.concurrent_g << "\n# (0-255)\nconcurrent_b=" << c.concurrent_b << "\n" "# (0-255)\nbackground_vocal_r=" << c.background_vocal_r << "\n# (0-255)\nbackground_vocal_g=" << c.background_vocal_g << "\n# (0-255)\nbackground_vocal_b=" << c.background_vocal_b << "\n" "# (0-255)\nwaiting_r=" << c.waiting_r << "\n# (0-255)\nwaiting_g=" << c.waiting_g << "\n# (0-255)\nwaiting_b=" << c.waiting_b << "\n" "# (0-255)\ntransition_r=" << c.transition_r << "\n# (0-255)\ntransition_g=" << c.transition_g << "\n# (0-255)\ntransition_b=" << c.transition_b << "\n" "# (0-255)\nstatus_r=" << c.status_r << "\n# (0-255)\nstatus_g=" << c.status_g << "\n# (0-255)\nstatus_b=" << c.status_b << "\n\n" "# Playback synchronization\n" "layer_transition_style=" << c.layer_transition_style << "\n" "layer_transition_seconds=" << c.layer_transition_seconds << "\n" "layer_explode_columns=" << c.layer_explode_columns << "\n" "layer_explode_rows=" << c.layer_explode_rows << "\n" "layer_fade_seconds=" << c.layer_fade_seconds << "\n" "# (-3000..3000 milliseconds; positive = lyrics earlier)\n" "sync_offset_ms=" << c.sync_offset_ms << "\n" "# (30-1000 milliseconds; 50 recommended for pause/resume accuracy)\n" "sync_poll_ms=" << c.sync_poll_ms << "\n" "# (0-80 milliseconds)\n" "sync_deadzone_ms=" << c.sync_deadzone_ms << "\n" "# (100-2000 milliseconds)\n" "sync_seek_threshold_ms=" << c.sync_seek_threshold_ms << "\n" "# (10-1000 milliseconds; legacy compatibility, observations are not rejected)\n" "sync_max_rtt_ms=" << c.sync_max_rtt_ms << "\n" "# (0.10-1.0)\n" "sync_correction=" << c.sync_correction << "\n" "# (response,midpoint; response is recommended for Cider)\n" "sync_sample_point=" << c.sync_sample_point << "\n" "# (true,false; legacy setting; state changes always re-anchor)\n" "sync_resync_on_state_change=" << (c.sync_resync_on_state_change ? "true" : "false") << "\n" "# (30-500 milliseconds; temporary fast sampling after song changes)\n" "track_change_poll_ms=" << c.track_change_poll_ms << "\n" "# (0.2-5.0 seconds)\n" "track_change_sync_seconds=" << c.track_change_sync_seconds << "\n" "# (50-1000 milliseconds; retry cadence while new-song lyrics are loading)\n" "lyrics_change_retry_ms=" << c.lyrics_change_retry_ms << "\n" "# (200-5000 milliseconds; legacy compatibility)\n" "playback_poll_ms=" << c.playback_poll_ms << "\n" "# (700-10000 milliseconds; steady-state lyric refresh)\n" "lyrics_poll_ms=" << c.lyrics_poll_ms << "\n\n" "# Terminal / fallback behavior\n" "# (true,false)\n" "estimate_unsynced=" << (c.estimate_unsynced ? "true" : "false") << "\n" "# (true,false)\n" "alternate_screen=" << (c.alternate_screen ? "true" : "false") << "\n" "# (true,false; true preserves terminal acrylic/transparency)\n" "use_terminal_background=" << (c.use_terminal_background ? "true" : "false") << "\n" "# (0-255)\nbackground_r=" << c.background_r << "\n# (0-255)\nbackground_g=" << c.background_g << "\n# (0-255)\nbackground_b=" << c.background_b << "\n" "# (1-3; legacy compatibility, does not duplicate characters)\n" "text_scale=" << c.text_scale << "\n\n" "# Legacy color aliases (kept for old configs; role-specific colors above are used for rendering)\n" "# (0-255)\nprimary_r=" << c.primary_r << "\n# (0-255)\nprimary_g=" << c.primary_g << "\n# (0-255)\nprimary_b=" << c.primary_b << "\n" "# (0-255)\nsecondary_r=" << c.secondary_r << "\n# (0-255)\nsecondary_g=" << c.secondary_g << "\n# (0-255)\nsecondary_b=" << c.secondary_b << "\n";
+    f << "# Cider Terminal Lyrics v3.2 configuration\n" "# This file is live-reloaded while the app is running.\n" "# Edit + save it; most changes appear within config_reload_ms.\n" "# Every setting below documents its accepted values/range.\n\n" "# (string; Cider token with playback + lyrics scopes, blank = authorize automatically)\n" "apptoken=" << c.apptoken << "\n" "# (true,false)\n" "auto_authorize=" << (c.auto_authorize ? "true" : "false") << "\n\n" "# Cider API connection\n" "# (hostname or IP)\n" "api_host=" << c.api_host << "\n" "# (1-65535)\n" "api_port=" << c.api_port << "\n" "# (500-30000)\n" "connect_timeout_ms=" << c.connect_timeout_ms << "\n\n" "# Live config reload\n" "# (50-5000)\n" "config_reload_ms=" << c.config_reload_ms << "\n\n" "# Renderer\n" "# (30-144)\n" "fps=" << c.fps << "\n" "# (0.03-2.0)\n" "fade_seconds=" << c.fade_seconds << "\n" "# (0.02-0.6)\n" "letter_fade_seconds=" << c.letter_fade_seconds << "\n" "# (true,false)\n" "bold_text=" << (c.bold_text ? "true" : "false") << "\n" "# (true,false)\n" "letter_by_letter=" << (c.letter_by_letter ? "true" : "false") << "\n" "# (true,false)\n" "synchronized_output=" << (c.synchronized_output ? "true" : "false") << "\n" "# (8-64)\n" "color_steps=" << c.color_steps << "\n" "# (100-2000; legacy, viewport is sampled every frame)\n" "resize_poll_ms=" << c.resize_poll_ms << "\n\n" "# Main active lyric\n" "# (true,false)\n" "big_font=" << (c.big_font ? "true" : "false") << "\n" "# (0.1-3.0)\n" "big_font_scale=" << c.big_font_scale << "\n" "# (true,false; shrink to fit terminal before using normal text)\n" "big_font_auto_fit=" << (c.big_font_auto_fit ? "true" : "false") << "\n" "# (3x5,5x7)\n" "big_font_style=" << c.big_font_style << "\n" "# (0 or 0.1-3.0; 0 inherits big_font_scale)\n" "big_font_width_scale=" << c.big_font_width_scale << "\n" "big_font_height_scale=" << c.big_font_height_scale << "\n" "# (0-4; unscaled cells)\n" "big_font_letter_spacing=" << c.big_font_letter_spacing << "\n" "# (0-4; terminal rows)\n" "big_font_line_gap=" << c.big_font_line_gap << "\n" "# (true,false)\n" "lock_focus_center=" << (c.lock_focus_center ? "true" : "false") << "\n" "# (0.02-0.95)\n" "focus_dim_alpha=" << c.focus_dim_alpha << "\n" "# (0-24)\n" "horizontal_padding=" << c.horizontal_padding << "\n\n" "# Gray/history/future context\n" "# (true,false)\n" "context_auto=" << (c.context_auto ? "true" : "false") << "\n" "# (0-100; used when context_auto=false)\n" "context_before=" << c.context_before << "\n" "# (0-100; used when context_auto=false)\n" "context_after=" << c.context_after << "\n" "# (0-500; 0 = terminal-height limit only)\n" "context_max_lines=" << c.context_max_lines << "\n" "# (0-12)\n" "context_edge_margin=" << c.context_edge_margin << "\n" "# (0-8)\n" "context_focus_gap=" << c.context_focus_gap << "\n" "# (0.05-1.0)\n" "context_alpha=" << c.context_alpha << "\n" "# (packed,spread)\n" "context_layout=" << c.context_layout << "\n" "# (true,false; legacy compatibility only)\n" "context_spread=" << (c.context_spread ? "true" : "false") << "\n" "# (true,false)\n" "show_previous=" << (c.show_previous ? "true" : "false") << "\n" "# (true,false)\n" "show_next=" << (c.show_next ? "true" : "false") << "\n" "# (1-6)\n" "line_spacing=" << c.line_spacing << "\n\n" "# Concurrent/background/duet vocals\n" "# (true,false)\n" "multilayer_lyrics=" << (c.multilayer_lyrics ? "true" : "false") << "\n" "# (true,false)\n" "multilayer_auto_fit=" << (c.multilayer_auto_fit ? "true" : "false") << "\n" "# (0-24; only used when multilayer_auto_fit=false)\n" "max_active_layers=" << c.max_active_layers << "\n" "# (0.05-0.95)\n" "layer_alpha=" << c.layer_alpha << "\n" "# (0.10-1.0)\n" "concurrent_alpha=" << c.concurrent_alpha << "\n" "# (0-6)\n" "active_layer_gap=" << c.active_layer_gap << "\n" "# (0-4)\n" "active_layer_spacing=" << c.active_layer_spacing << "\n\n" "# Instrumental / waiting animation\n" "# (true,false)\n" "waiting_animation=" << (c.waiting_animation ? "true" : "false") << "\n" "# (0.2-8.0 seconds)\n" "waiting_min_gap=" << c.waiting_min_gap << "\n" "# (0.25-3.0 seconds)\n" "waiting_dot_period=" << c.waiting_dot_period << "\n" "# (0-4 rows)\n" "waiting_bounce_rows=" << c.waiting_bounce_rows << "\n" "# (0.08-1.5 seconds)\n" "waiting_explode_seconds=" << c.waiting_explode_seconds << "\n" "# (2-40 columns)\n" "waiting_explode_columns=" << c.waiting_explode_columns << "\n\n" "# Whole-window song-change animation\n" "# (match,none,fade,explode,grow,swipe_left,swipe_right,slide_left,slide_right,slide_up,slide_down,dissolve,ripple,curtain)\n" "song_transition_style=" << c.song_transition_style << "\n" "# (0.14-2.5 seconds; half for fade-out and half for fade-in)\n" "song_transition_seconds=" << c.song_transition_seconds << "\n\n" "# Normal line-change animation\n" "# (none,burst,wave,grow,swipe_left,swipe_right,slide_left,slide_right,slide_up,slide_down,dissolve,ripple,curtain)\n" "line_transition_style=" << c.line_transition_style << "\n" "# (0.08-1.5 seconds)\n" "line_transition_seconds=" << c.line_transition_seconds << "\n" "# (2-80 columns)\n" "line_transition_columns=" << c.line_transition_columns << "\n" "# (0-10 rows)\n" "line_transition_rows=" << c.line_transition_rows << "\n" "# (4-64 particles)\n" "line_transition_particles=" << c.line_transition_particles << "\n" "# (linear,smoothstep,smootherstep,ease_out_cubic,ease_in_out_cubic,ease_out_quint)\n" "line_transition_easing=" << c.line_transition_easing << "\n" "# (0.0-12.0 terminal cells; 0 = hard edge)\n" "transition_soft_edge_cells=" << c.transition_soft_edge_cells << "\n" "# (true,false)\n" "transition_motion_blur=" << (c.transition_motion_blur ? "true" : "false") << "\n" "# (0.0-1.0)\n" "transition_motion_blur_strength=" << c.transition_motion_blur_strength << "\n" "# (true,false; only slide_up/slide_down: morph inactive gray text into the large active lyric)\n" "vertical_slide_morph=" << (c.vertical_slide_morph ? "true" : "false") << "\n" "# (0.15-0.95; starting size of the large lyric during the vertical morph)\n" "vertical_slide_start_scale=" << c.vertical_slide_start_scale << "\n" "# (0.05-1.0; brightness of the small inactive text at the start of the morph)\n" "vertical_slide_source_alpha=" << c.vertical_slide_source_alpha << "\n" "# (0-8 rows; extra starting gap from the focused block)\n" "vertical_slide_source_gap=" << c.vertical_slide_source_gap << "\n\n" "# Role-specific RGB lyric colours (0-255 for all RGB settings)\n" "focus_r=" << c.focus_r << "\nfocus_g=" << c.focus_g << "\nfocus_b=" << c.focus_b << "\n" "context_r=" << c.context_r << "\ncontext_g=" << c.context_g << "\ncontext_b=" << c.context_b << "\n" "concurrent_r=" << c.concurrent_r << "\nconcurrent_g=" << c.concurrent_g << "\nconcurrent_b=" << c.concurrent_b << "\n" "background_vocal_r=" << c.background_vocal_r << "\nbackground_vocal_g=" << c.background_vocal_g << "\nbackground_vocal_b=" << c.background_vocal_b << "\n" "waiting_r=" << c.waiting_r << "\nwaiting_g=" << c.waiting_g << "\nwaiting_b=" << c.waiting_b << "\n" "transition_r=" << c.transition_r << "\ntransition_g=" << c.transition_g << "\ntransition_b=" << c.transition_b << "\n" "status_r=" << c.status_r << "\nstatus_g=" << c.status_g << "\nstatus_b=" << c.status_b << "\n\n" "# Playback synchronization\n" "layer_transition_style=" << c.layer_transition_style << "\n" "layer_transition_seconds=" << c.layer_transition_seconds << "\n" "layer_explode_columns=" << c.layer_explode_columns << "\n" "layer_explode_rows=" << c.layer_explode_rows << "\n" "layer_fade_seconds=" << c.layer_fade_seconds << "\n" "# (-3000..3000 milliseconds; positive = lyrics earlier)\n" "sync_offset_ms=" << c.sync_offset_ms << "\n" "# (30-1000 milliseconds; 50 recommended for pause/resume accuracy)\n" "sync_poll_ms=" << c.sync_poll_ms << "\n" "# (0-80 milliseconds)\n" "sync_deadzone_ms=" << c.sync_deadzone_ms << "\n" "# (100-2000 milliseconds)\n" "sync_seek_threshold_ms=" << c.sync_seek_threshold_ms << "\n" "# (10-1000 milliseconds; legacy compatibility, observations are not rejected)\n" "sync_max_rtt_ms=" << c.sync_max_rtt_ms << "\n" "# (0.10-1.0)\n" "sync_correction=" << c.sync_correction << "\n" "# (response,midpoint; response is recommended for Cider)\n" "sync_sample_point=" << c.sync_sample_point << "\n" "# (true,false; legacy setting; state changes always re-anchor)\n" "sync_resync_on_state_change=" << (c.sync_resync_on_state_change ? "true" : "false") << "\n" "# (30-500 milliseconds; temporary fast sampling after song changes)\n" "track_change_poll_ms=" << c.track_change_poll_ms << "\n" "# (0.2-5.0 seconds)\n" "track_change_sync_seconds=" << c.track_change_sync_seconds << "\n" "# (50-1000 milliseconds; retry cadence while new-song lyrics are loading)\n" "lyrics_change_retry_ms=" << c.lyrics_change_retry_ms << "\n" "# (200-5000 milliseconds; legacy compatibility)\n" "playback_poll_ms=" << c.playback_poll_ms << "\n" "# (700-10000 milliseconds; steady-state lyric refresh)\n" "lyrics_poll_ms=" << c.lyrics_poll_ms << "\n\n" "# Terminal / fallback behavior\n" "# (true,false)\n" "estimate_unsynced=" << (c.estimate_unsynced ? "true" : "false") << "\n" "# (true,false)\n" "alternate_screen=" << (c.alternate_screen ? "true" : "false") << "\n" "# (true,false; true preserves terminal acrylic/transparency)\n" "use_terminal_background=" << (c.use_terminal_background ? "true" : "false") << "\n" "background_r=" << c.background_r << "\nbackground_g=" << c.background_g << "\nbackground_b=" << c.background_b << "\n" "# (1-3; legacy compatibility, does not duplicate characters)\n" "text_scale=" << c.text_scale << "\n\n" "# Legacy color aliases (kept for old configs; role-specific colors above are used for rendering)\n" "primary_r=" << c.primary_r << "\nprimary_g=" << c.primary_g << "\nprimary_b=" << c.primary_b << "\n" "secondary_r=" << c.secondary_r << "\nsecondary_g=" << c.secondary_g << "\nsecondary_b=" << c.secondary_b << "\n";
     f.close();
 #ifndef _WIN32
     chmod(path.string().c_str(),S_IRUSR | S_IWUSR);
@@ -873,7 +879,7 @@ bool connect_with_timeout(socket_t sock,const sockaddr* address,socklen_t length
 #endif
     return connected;
 }
-std::optional<HttpResponse> http_request(const std::string& method,const std::string& path,const std::string& token,const std::string& body,int timeout_ms) {
+std::optional<HttpResponse> http_request(const std::string& method,const std::string& path,const std::string& token,const std::string& body,int timeout_ms,const std::function<bool()>& cancelled) {
     g_http_error.clear();
     const ApiEndpoint api = api_endpoint_snapshot();
     if(timeout_ms < 0) timeout_ms = api.timeout_ms;
@@ -949,8 +955,25 @@ std::optional<HttpResponse> http_request(const std::string& method,const std::st
         return std::nullopt;
     }
     std::string raw;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    size_t body_start = std::string::npos;
+    std::optional<size_t> content_length;
+    bool chunked = false;
     char buf[8192];
     for(;;) {
+        if(!g_running || (cancelled && cancelled())) { close_socket(sock); return std::nullopt; }
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if(remaining <= 0) { g_http_error = "HTTP response timed out"; close_socket(sock); return std::nullopt; }
+        fd_set readable; FD_ZERO(&readable); FD_SET(sock,&readable);
+        timeval wait{}; wait.tv_usec = static_cast<long>(std::min<std::int64_t>(50,remaining) * 1000);
+        const int ready = select(static_cast<int>(sock + 1),&readable,nullptr,nullptr,&wait);
+        if(ready == 0) continue;
+        if(ready < 0) {
+#ifndef _WIN32
+            if(errno == EINTR) continue;
+#endif
+            g_http_error = last_socket_error_text(); close_socket(sock); return std::nullopt;
+        }
 #ifdef _WIN32
         int n = recv(sock,buf,static_cast<int>(sizeof(buf)),0);
 #else
@@ -964,6 +987,22 @@ std::optional<HttpResponse> http_request(const std::string& method,const std::st
         }
         raw.append(buf,static_cast<size_t>(n));
         if(raw.size() > 16 * 1024 * 1024) { g_http_error = "HTTP response exceeds 16 MiB"; close_socket(sock); return std::nullopt; }
+        if(body_start == std::string::npos) {
+            const size_t end = raw.find("\r\n\r\n");
+            if(end != std::string::npos) {
+                body_start = end + 4;
+                std::istringstream headers(raw.substr(0,end));
+                std::string header;
+                while(std::getline(headers,header)) {
+                    const size_t colon = header.find(':');
+                    if(colon == std::string::npos) continue;
+                    const std::string name = lower_ascii(trim(header.substr(0,colon))),value = lower_ascii(trim(header.substr(colon + 1)));
+                    if(name == "content-length") { try { content_length = static_cast<size_t>(std::stoull(value)); } catch(...) { g_http_error = "Invalid HTTP content length"; close_socket(sock); return std::nullopt; } }
+                    if(name == "transfer-encoding") chunked = value.find("chunked") != std::string::npos;
+                }
+            }
+        }
+        if(body_start != std::string::npos && ((!chunked && content_length && raw.size() - body_start >= *content_length) || (chunked && decode_chunked(raw.substr(body_start))))) break;
     }
     close_socket(sock);
     size_t split = raw.find("\r\n\r\n");
@@ -1001,6 +1040,8 @@ std::optional<HttpResponse> http_request(const std::string& method,const std::st
         }
         response.body = std::move(*decoded);
     } else {
+        if(content_length && payload.size() < *content_length) { g_http_error = "Incomplete HTTP response"; return std::nullopt; }
+        if(content_length) payload.resize(*content_length);
         response.body = std::move(payload);
     }
     return response;
@@ -1108,13 +1149,17 @@ void normalize_line_timings(Lyrics& lyrics,double duration,bool estimate_unsynce
     }
 }
 std::optional<Playback> fetch_playback(const std::string& token) {
+    const auto request_start = Clock::now();
     auto r = http_request("GET","/api/v2/playback",token);
+    const auto request_end = Clock::now();
     if(!r || r->status != 200) return std::nullopt;
     auto root = parse_json(r->body);
     if(!root) return std::nullopt;
     const Json* data = root->get("data");
     if(!data) return std::nullopt;
     Playback p;
+    p.observed_at = request_end;
+    p.observation_rtt = std::chrono::duration<double>(request_end - request_start).count();
     p.state = get_string(data,"state","stopped");
     p.rate = get_number(data,"rate",1.0);
     const Json* now_playing = data->get("nowPlaying");
@@ -1127,6 +1172,7 @@ std::optional<Playback> fetch_playback(const std::string& token) {
     auto current = number_from_any(time,{"currentTime"});
     if(!current) return std::nullopt;
     p.current = *current;
+    p.metadata_current = *current;
     p.duration = get_number(time,"duration",get_number(now_playing,"durationInMillis",0.0) / 1000.0);
     const auto time_start = Clock::now();
     auto live_time = http_request("GET","/api/v2/playback/time",token);
@@ -1134,7 +1180,7 @@ std::optional<Playback> fetch_playback(const std::string& token) {
         auto live_root = parse_json(live_time->body);
         const Json* live = live_root ? live_root->get("data") : nullptr;
         auto position = number_from_any(live,{"currentTime"});
-        if(position && std::isfinite(*position) && *position >= 0.0) { p.current = *position; p.duration = get_number(live,"duration",p.duration); p.observation_rtt = std::chrono::duration<double>(Clock::now() - time_start).count(); }
+        if(position && std::isfinite(*position) && *position >= 0.0) { p.current = *position; p.duration = get_number(live,"duration",p.duration); p.observed_at = Clock::now(); p.observation_rtt = std::chrono::duration<double>(p.observed_at - time_start).count(); }
     }
     if(!std::isfinite(p.current) || !std::isfinite(p.duration) || !std::isfinite(p.rate)) return std::nullopt;
     p.current = std::max(0.0,p.current);
@@ -1146,8 +1192,8 @@ std::optional<Playback> fetch_playback(const std::string& token) {
 }
 enum class LyricsStatus { Ok,NoTrackOrLyrics,Unauthorized,Error };
 struct LyricsFetch { LyricsStatus status = LyricsStatus::Error; std::optional<Lyrics> lyrics; std::string message; };
-LyricsFetch fetch_lyrics(const std::string& token) {
-    auto r = http_request("GET","/api/v2/lyrics/current?words=true",token,{},6000);
+LyricsFetch fetch_lyrics(const std::string& token,const std::function<bool()>& cancelled = {}) {
+    auto r = http_request("GET","/api/v2/lyrics/current?words=true",token,{},6000,cancelled);
     if(!r) return {LyricsStatus::Error,std::nullopt,"Cider connection failed"};
     if(r->status == 200) {
         auto lyrics = parse_lyrics_payload(r->body);
@@ -1208,7 +1254,9 @@ std::optional<std::string> ensure_token(Config& config,const std::filesystem::pa
 }
 std::string lyrics_signature(const Lyrics& lyrics) {
     if(lyrics.lines.empty()) return {};
-    return lyrics.provider + "\x1f" + std::to_string(lyrics.lines.size()) + "\x1f" + lyrics.lines.front().text + "\x1f" + lyrics.lines.back().text;
+    std::ostringstream signature;
+    for(const auto& line : lyrics.lines) signature << line.text.size() << ':' << line.text << ':' << line.is_background << ':' << line.is_duet << ';';
+    return signature.str();
 }
 std::string playback_track_key(const Playback& p) {
     if(!p.track_id.empty()) return "id:" + p.track_id;
@@ -1231,7 +1279,10 @@ void sleep_interruptibly_until(Clock::time_point target) {
 double playback_position(const Playback& playback,Clock::time_point sample,Clock::time_point now,double correction,const Config& config) {
     const double elapsed = std::max(0.0,std::chrono::duration<double>(now - sample).count());
     double position = playback.current;
-    if(playback.state == "playing") position += elapsed * playback.rate + correction * std::exp(-elapsed * config.sync_correction / 0.08);
+    if(playback.state == "playing") {
+        const double decay = std::max(0.08 / config.sync_correction,std::abs(correction) / std::max(0.05,playback.rate * 0.5));
+        position += elapsed * playback.rate + correction * std::exp(-elapsed / decay);
+    }
     return playback.duration > 0.0 ? std::clamp(position,0.0,playback.duration) : std::max(0.0,position);
 }
 bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sample,double round_trip,const Config& config) {
@@ -1243,31 +1294,60 @@ bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sam
         fetched.album = shared.playback.album;
     }
     const std::string key = playback_track_key(fetched);
-    if(!shared.track_key.empty() && !key.empty() && key != shared.track_key && fetched.state == "playing") {
-        if(shared.pending_track_key == key) ++shared.pending_track_samples;
+    const bool was_pending = shared.playback.transition_pending;
+    if(!shared.track_key.empty() && key != shared.track_key) {
+        if(shared.pending_track_samples > 0 && shared.pending_track_key == key) ++shared.pending_track_samples;
         else { shared.pending_track_key = key; shared.pending_track_samples = 1; }
-        if(shared.pending_track_samples < 2) return false;
+        shared.playback.transition_pending = true;
+        if(shared.pending_track_samples < 2) return !was_pending;
     } else { shared.pending_track_key.clear(); shared.pending_track_samples = 0; }
-    const bool restarted = !key.empty() && key == shared.track_key && fetched.state == "playing" && shared.playback.duration > 10.0 && shared.playback.current >= shared.playback.duration - 3.0 && fetched.current < 2.0 && shared.playback.current - fetched.current > 5.0;
+    const double previous_position = playback_position(shared.playback,shared.playback_sample_time,sample,shared.clock_correction,config);
+    const bool restarted = !key.empty() && key == shared.track_key && fetched.state == "playing" && shared.playback.duration >= 10.0 && previous_position >= shared.playback.duration - 1.0 && fetched.current < 2.0 && previous_position - fetched.current > 5.0;
+    if(restarted) {
+        if(!shared.pending_restart) shared.pending_restart = sample;
+        shared.playback.transition_pending = true;
+        if(fetched.metadata_current >= 2.0 || std::chrono::duration<double>(sample - *shared.pending_restart).count() < 0.15) return !was_pending;
+    }
+    shared.pending_restart.reset();
+    shared.pending_track_key.clear(); shared.pending_track_samples = 0;
+    shared.playback.transition_pending = false;
     const bool track_changed = key != shared.track_key || restarted;
     const bool state_changed = shared.have_playback && fetched.state != shared.playback.state;
     const bool continuous = shared.have_playback && !track_changed && !state_changed && fetched.state == "playing" && fetched.rate == shared.playback.rate;
     const double raw_position = fetched.current;
     const bool repeated = continuous && std::abs(raw_position - shared.last_raw_position) < 0.000001;
     shared.last_raw_position = raw_position;
-    if(repeated) { shared.playback.duration = fetched.duration; return false; }
-    const bool settling = track_changed || std::chrono::duration<double>(sample - shared.last_track_change).count() < config.track_change_sync_seconds;
+    if(repeated) { shared.playback.duration = fetched.duration; return was_pending; }
     if(fetched.state == "playing" && config.sync_sample_point == "midpoint") fetched.current += (fetched.observation_rtt >= 0.0 ? fetched.observation_rtt : round_trip) * 0.5 * fetched.rate;
-    const double predicted = playback_position(shared.playback,shared.playback_sample_time,sample,shared.clock_correction,config);
-    const double error = predicted - fetched.current;
-    if(continuous && !settling && std::abs(error) * 1000.0 < config.sync_seek_threshold_ms) fetched.current = std::abs(error) * 1000.0 <= config.sync_deadzone_ms ? predicted : predicted - error * config.sync_correction;
+    const double error = previous_position - fetched.current;
     shared.clock_correction = 0.0;
-    if(track_changed) { shared.previous_lyrics_id = shared.lyrics ? shared.lyrics->id : std::string{}; shared.previous_lyrics_signature = shared.lyrics ? lyrics_signature(*shared.lyrics) : std::string{}; shared.lyrics.reset(); shared.status = key.empty() ? "Waiting for a song…" : "Loading lyrics…"; shared.last_track_change = sample; ++shared.track_generation; }
+    if(continuous && std::abs(error) * 1000.0 < config.sync_seek_threshold_ms) {
+        if(std::abs(error) * 1000.0 <= config.sync_deadzone_ms) fetched.current = previous_position;
+        else shared.clock_correction = error;
+    }
+    if(track_changed) {
+        const bool same_recording = shared.lyrics && !fetched.name.empty() && !fetched.artist.empty() && fetched.name == shared.playback.name && fetched.artist == shared.playback.artist && fetched.album == shared.playback.album && std::abs(fetched.duration - shared.playback.duration) < 1.0;
+        if(!restarted && !same_recording) {
+            if(shared.lyrics) {
+                shared.previous_lyrics_id = shared.lyrics->id;
+                shared.previous_lyrics_signature = lyrics_signature(*shared.lyrics);
+                auto& cache = shared.lyrics_cache;
+                cache.erase(std::remove_if(cache.begin(),cache.end(),[&](const auto& item){return item.first == shared.track_key;}),cache.end());
+                cache.emplace_back(shared.track_key,shared.lyrics);
+                if(cache.size() > 8) cache.erase(cache.begin());
+            }
+            shared.lyrics.reset();
+            for(const auto& item : shared.lyrics_cache) if(item.first == key) { shared.lyrics = item.second; break; }
+        }
+        shared.status = shared.lyrics ? "" : key.empty() ? "Waiting for a song…" : "Loading lyrics…";
+        shared.last_track_change = sample;
+        ++shared.track_generation;
+    }
     shared.track_key = key;
     shared.playback = std::move(fetched);
     shared.have_playback = true;
     shared.playback_sample_time = sample;
-    return track_changed || state_changed;
+    return track_changed || state_changed || was_pending;
 }
 void playback_worker(SharedRuntime& shared,ConfigStore& configs) {
     while(g_running) {
@@ -1279,7 +1359,7 @@ void playback_worker(SharedRuntime& shared,ConfigStore& configs) {
         Clock::time_point last_change;
         {
             std::lock_guard<std::mutex> lock(shared.mutex);
-            if(fetched) notify = apply_playback(shared,*fetched,end,std::chrono::duration<double>(end - start).count(),config);
+            if(fetched) notify = apply_playback(shared,*fetched,fetched->observed_at,std::chrono::duration<double>(end - start).count(),config);
             last_change = shared.last_track_change;
         }
         if(notify) shared.cv.notify_all();
@@ -1287,57 +1367,52 @@ void playback_worker(SharedRuntime& shared,ConfigStore& configs) {
         sleep_interruptibly_until(start + std::chrono::milliseconds(fast ? std::min(config.track_change_poll_ms,config.sync_poll_ms) : config.sync_poll_ms));
     }
 }
+bool accept_lyrics(SharedRuntime& shared,Lyrics lyrics,const Config& config) {
+    const std::string signature = lyrics_signature(lyrics);
+    if(lyrics.lines.empty() || std::none_of(lyrics.lines.begin(),lyrics.lines.end(),[](const LyricLine& line){return !line.empty && !trim(line.text).empty();})) return false;
+    if(shared.lyrics) return signature == lyrics_signature(*shared.lyrics);
+    const bool previous_content = !shared.previous_lyrics_signature.empty() && signature == shared.previous_lyrics_signature;
+    const bool previous_identity = lyrics.id.empty() || shared.previous_lyrics_id.empty() || lyrics.id == shared.previous_lyrics_id;
+    if(previous_content && previous_identity) return false;
+    normalize_line_timings(lyrics,shared.playback.duration,config.estimate_unsynced);
+    for(auto& line : lyrics.lines) line.glyphs = build_glyph_schedule(line);
+    shared.lyrics = std::make_shared<Lyrics>(std::move(lyrics));
+    shared.status.clear();
+    return true;
+}
 void lyrics_worker(SharedRuntime& shared,ConfigStore& configs) {
-    std::uint64_t seen_generation = static_cast<std::uint64_t>(-1);
     while(g_running) {
         const Config config = configs.snapshot();
-        std::string key_before;
-        std::string playback_state;
         std::uint64_t generation = 0;
         {
-            std::lock_guard<std::mutex> lock(shared.mutex);
-            key_before = shared.track_key;
-            playback_state = shared.playback.state;
+            std::unique_lock<std::mutex> lock(shared.mutex);
             generation = shared.track_generation;
+            if(shared.track_key.empty() || shared.playback.transition_pending) { shared.cv.wait_for(lock,std::chrono::milliseconds(config.sync_poll_ms)); continue; }
         }
-        if(key_before.empty()) { std::unique_lock<std::mutex> lock(shared.mutex); shared.cv.wait_for(lock,std::chrono::milliseconds(config.sync_poll_ms),[&]{return !g_running || shared.track_generation != generation;}); continue; }
-        auto result = fetch_lyrics(config.apptoken);
+        auto cancelled = [&] { std::lock_guard<std::mutex> lock(shared.mutex); return shared.track_generation != generation || shared.playback.transition_pending; };
+        auto result = fetch_lyrics(config.apptoken,cancelled);
         if(!g_running) break;
-        bool stale = false;
         bool loaded = false;
+        bool settling = false;
+        bool playing = false;
         {
             std::lock_guard<std::mutex> lock(shared.mutex);
-            stale = generation != shared.track_generation || (!key_before.empty() && !shared.track_key.empty() && key_before != shared.track_key);
-            if(!stale) {
-                if(result.status == LyricsStatus::Ok && result.lyrics) {
-                    const bool future_id = shared.lyrics && !shared.lyrics->id.empty() && !result.lyrics->id.empty() && shared.lyrics->id != result.lyrics->id;
-                    if(future_id) { loaded = true; }
-                    else {
-                    const bool old_id = !shared.previous_lyrics_id.empty() && !result.lyrics->id.empty() && result.lyrics->id == shared.previous_lyrics_id;
-                    const bool old_signature = result.lyrics->id.empty() && !shared.previous_lyrics_signature.empty() && lyrics_signature(*result.lyrics) == shared.previous_lyrics_signature;
-                    const bool stale_cache = (old_id || old_signature) && std::chrono::duration<double>(Clock::now() - shared.last_track_change).count() < 2.0;
-                    if(stale_cache) { shared.lyrics.reset(); shared.status = "Loading lyrics…"; }
-                    else {
-                        normalize_line_timings(*result.lyrics,shared.playback.duration,config.estimate_unsynced);
-                        for(auto& line:result.lyrics->lines) line.glyphs = build_glyph_schedule(line);
-                        shared.lyrics = std::make_shared<Lyrics>(std::move(*result.lyrics));
-                        shared.previous_lyrics_id.clear(); shared.previous_lyrics_signature.clear();
-                        shared.status.clear(); loaded = true;
-                    }
-                    }
-                } else if(result.status == LyricsStatus::NoTrackOrLyrics) {
-                    if(!shared.lyrics) shared.status = playback_state == "stopped" ? "Waiting for a song…" : (result.message.find("LYRICS_NOT_FOUND") != std::string::npos ? "No lyrics available" : "Loading lyrics…");
-                } else if(result.status == LyricsStatus::Unauthorized) {
-                    shared.status = "Cider token no longer has lyrics access";
-                } else if(!result.message.empty() && !shared.lyrics) {
-                    shared.status = result.message;
-                }
-            }
-            seen_generation = generation;
+            if(generation != shared.track_generation || shared.playback.transition_pending) continue;
+            settling = std::chrono::duration<double>(Clock::now() - shared.last_track_change).count() < config.track_change_sync_seconds;
+            playing = shared.playback.state == "playing";
+            if(result.status == LyricsStatus::Ok && result.lyrics) {
+                const bool empty = std::none_of(result.lyrics->lines.begin(),result.lyrics->lines.end(),[](const LyricLine& line){return !line.empty && !trim(line.text).empty();});
+                loaded = accept_lyrics(shared,std::move(*result.lyrics),config);
+                if(!loaded && !shared.lyrics) shared.status = empty ? "No lyrics available" : "Loading lyrics…";
+            } else if(result.status == LyricsStatus::NoTrackOrLyrics) {
+                if(!shared.lyrics) shared.status = result.message.find("LYRICS_NOT_FOUND") != std::string::npos ? "No lyrics available" : "Loading lyrics…";
+            } else if(result.status == LyricsStatus::Unauthorized) {
+                if(!shared.lyrics) shared.status = "Cider token no longer has lyrics access";
+            } else if(!result.message.empty() && !shared.lyrics) shared.status = result.message;
         }
-        const int wait_ms = (!loaded && playback_state == "playing") ? config.lyrics_change_retry_ms : config.lyrics_poll_ms;
+        const int wait_ms = loaded ? config.lyrics_poll_ms : (playing || settling) ? config.lyrics_change_retry_ms : config.lyrics_poll_ms;
         std::unique_lock<std::mutex> lock(shared.mutex);
-        shared.cv.wait_for(lock,std::chrono::milliseconds(wait_ms),[&] { return !g_running || shared.track_generation != seen_generation; });
+        shared.cv.wait_for(lock,std::chrono::milliseconds(wait_ms),[&] { return !g_running || shared.track_generation != generation || shared.playback.transition_pending; });
     }
 }
 std::vector<std::string> utf8_units(const std::string& s) {

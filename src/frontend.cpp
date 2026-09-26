@@ -7,29 +7,27 @@ struct TermSize {
     bool operator!=(const TermSize& o) const { return !(*this == o); }
 };
 #ifdef _WIN32
-TermSize terminal_size_from_handle(HANDLE h,TermSize fallback = {}) {
-    TermSize out = fallback;
-    if(h == nullptr || h == INVALID_HANDLE_VALUE) return out;
+std::optional<TermSize> terminal_size_from_handle(HANDLE h) {
+    TermSize out;
+    if(h == nullptr || h == INVALID_HANDLE_VALUE) return std::nullopt;
     CONSOLE_SCREEN_BUFFER_INFO info{};
     if(GetConsoleScreenBufferInfo(h,&info)) {
         const int view_cols = static_cast<int>(info.srWindow.Right - info.srWindow.Left + 1);
         const int view_rows = static_cast<int>(info.srWindow.Bottom - info.srWindow.Top + 1);
         if(view_cols > 0) out.cols = view_cols;
         if(view_rows > 0) out.rows = view_rows;
-    }
-    out.cols = std::max(20,out.cols);
-    out.rows = std::max(8,out.rows);
+    } else return std::nullopt;
+    out.cols = std::max(1,out.cols);
+    out.rows = std::max(1,out.rows);
     return out;
 }
 #endif
 TermSize terminal_size() {
     TermSize out;
 #ifdef _WIN32
-    static HANDLE conout = [] {
-        return CreateFileW(L"CONOUT$",GENERIC_READ | GENERIC_WRITE,FILE_SHARE_READ | FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);
-    }();
-    if(conout != INVALID_HANDLE_VALUE) out = terminal_size_from_handle(conout,out);
-    else out = terminal_size_from_handle(GetStdHandle(STD_OUTPUT_HANDLE),out);
+    if(auto live = terminal_size_from_handle(GetStdHandle(STD_OUTPUT_HANDLE))) return *live;
+    HANDLE conout = CreateFileW(L"CONOUT$",GENERIC_READ,FILE_SHARE_READ | FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);
+    if(conout != INVALID_HANDLE_VALUE) { auto live = terminal_size_from_handle(conout); CloseHandle(conout); if(live) out = *live; }
 #else
     winsize ws{};
     int fds[] = { STDOUT_FILENO,STDERR_FILENO,STDIN_FILENO };
@@ -40,8 +38,8 @@ TermSize terminal_size() {
             break;
         }
     }
-    out.cols = std::max(20,out.cols);
-    out.rows = std::max(8,out.rows);
+    out.cols = std::max(1,out.cols);
+    out.rows = std::max(1,out.rows);
 #endif
     return out;
 }
@@ -203,9 +201,9 @@ CellStyle style_for_alpha(double alpha,ColorRole role,const Config& config) {
     alpha = std::round(alpha * (steps - 1)) / static_cast<double>(steps - 1);
     const auto rgb = role_color(role,config);
     CellStyle s;
-    s.r = static_cast<int>(std::lround(rgb[0] * alpha));
-    s.g = static_cast<int>(std::lround(rgb[1] * alpha));
-    s.b = static_cast<int>(std::lround(rgb[2] * alpha));
+    s.r = static_cast<int>(std::lround(rgb[0] * alpha + (config.use_terminal_background ? 0 : config.background_r) * (1.0 - alpha)));
+    s.g = static_cast<int>(std::lround(rgb[1] * alpha + (config.use_terminal_background ? 0 : config.background_g) * (1.0 - alpha)));
+    s.b = static_cast<int>(std::lround(rgb[2] * alpha + (config.use_terminal_background ? 0 : config.background_b) * (1.0 - alpha)));
     s.bold = config.bold_text && (role == ColorRole::Focus || role == ColorRole::Concurrent) && alpha > 0.72;
     return s;
 }
@@ -220,11 +218,18 @@ public:
         if(row < 1 || row > rows_ || col < 1 || col > cols_ || glyph.empty()) return 0;
         int width = unicode_cell_width(glyph);
         if(width <= 0) {
-            if(col > 1) at(row,col - 1).glyph += glyph;
+            int previous = col - 1;
+            if(previous > 1 && at(row,previous).continuation) --previous;
+            if(previous >= 1) at(row,previous).glyph += glyph;
             return 0;
         }
         width = std::min(width,2);
         if(col + width - 1 > cols_) return 0;
+        for(int x = col;x < col + width;++x) {
+            if(at(row,x).continuation && x > 1) at(row,x - 1) = Cell{};
+            if(at(row,x).width == 2 && x < cols_) at(row,x + 1) = Cell{};
+            at(row,x) = Cell{};
+        }
         Cell& c = at(row,col);
         c.glyph = glyph;
         c.style = style;
@@ -286,22 +291,22 @@ Screen animate_window_frame(const Screen& source,double progress,bool incoming,c
         double coverage = p;
         if(style == "explode" || style == "grow" || style == "ripple" || style == "curtain") {
             const double threshold = style == "curtain" ? std::abs(nx - 0.5) * 2.0 : style == "grow" ? std::max(std::abs(nx - 0.5) * 2.0,std::abs(ny - 0.5) * 2.0) : std::min(1.0,std::hypot(nx - 0.5,ny - 0.5) * 1.45);
-            coverage = smoothstep((p - threshold + 0.10) / 0.10);
-        } else if(style == "swipe_left" || style == "slide_left") coverage = smoothstep((p - nx + 0.08) / 0.08);
-        else if(style == "swipe_right" || style == "slide_right") coverage = smoothstep((p - (1.0 - nx) + 0.08) / 0.08);
-        else if(style == "slide_up") coverage = smoothstep((p - ny + 0.08) / 0.08);
-        else if(style == "slide_down") coverage = smoothstep((p - (1.0 - ny) + 0.08) / 0.08);
+            coverage = smoothstep((p * 1.10 - threshold) / 0.10);
+        } else if(style == "swipe_left" || style == "slide_left") coverage = smoothstep((p * 1.08 - nx) / 0.08);
+        else if(style == "swipe_right" || style == "slide_right") coverage = smoothstep((p * 1.08 - (1.0 - nx)) / 0.08);
+        else if(style == "slide_up") coverage = smoothstep((p * 1.08 - ny) / 0.08);
+        else if(style == "slide_down") coverage = smoothstep((p * 1.08 - (1.0 - ny)) / 0.08);
         else if(style == "dissolve") {
             std::uint32_t hash = static_cast<std::uint32_t>(row * 73856093u) ^ static_cast<std::uint32_t>(col * 19349663u);
             hash ^= hash >> 13; hash *= 1274126177u; hash ^= hash >> 16;
-            coverage = smoothstep((p - (hash & 65535u) / 65535.0 + 0.12) / 0.12);
+            coverage = smoothstep((p * 1.12 - (hash & 65535u) / 65535.0) / 0.12);
         }
         const double strength = incoming ? coverage : 1.0 - coverage;
         if(strength < 0.025) continue;
         CellStyle shaded = cell.style;
-        shaded.r = static_cast<int>(std::lround(shaded.r * strength));
-        shaded.g = static_cast<int>(std::lround(shaded.g * strength));
-        shaded.b = static_cast<int>(std::lround(shaded.b * strength));
+        shaded.r = static_cast<int>(std::lround(shaded.r * strength + (config.use_terminal_background ? 0 : config.background_r) * (1.0 - strength)));
+        shaded.g = static_cast<int>(std::lround(shaded.g * strength + (config.use_terminal_background ? 0 : config.background_g) * (1.0 - strength)));
+        shaded.b = static_cast<int>(std::lround(shaded.b * strength + (config.use_terminal_background ? 0 : config.background_b) * (1.0 - strength)));
         shaded.bold = shaded.bold && strength > 0.72;
         result.put(row,col,cell.glyph,shaded);
     }
@@ -416,6 +421,10 @@ void draw_centered_row(Screen& screen,int row,const std::string& text,double alp
         col += w;
     }
 }
+void draw_pause_indicator(Screen& screen,const Config& config) {
+    const int right = std::max(1,screen.cols() - std::min(config.horizontal_padding,screen.cols() - 1));
+    screen.put(1,right,"⏸",style_for_alpha(0.82,ColorRole::Status,config));
+}
 bool visible_line(const LyricLine& line) {
     return !line.empty && !trim(line.text).empty();
 }
@@ -452,6 +461,7 @@ double glyph_focus_alpha(const LyricLine& line,const TimedGlyph& glyph,double t,
     return config.focus_dim_alpha + (1.0 - config.focus_dim_alpha) * p;
 }
 double line_transition_progress(const LyricLine& line,double t,const Config& config);
+double line_animation_seconds(const LyricLine& line,const Config& config) { return line.end > line.start ? std::max(0.01,std::min(config.line_transition_seconds,(line.end - line.start) * 0.5)) : config.line_transition_seconds; }
 void draw_progressive_normal_row(Screen& screen,int row,const LyricLine& line,double t,double base_alpha,double high_alpha,ColorRole role,const Config& config) {
     if(row < 1 || row > screen.rows() || line.text.empty()) return;
     std::vector<TimedGlyph> temporary;
@@ -488,7 +498,7 @@ void draw_progressive_normal_row(Screen& screen,int row,const LyricLine& line,do
         double p = (!config.letter_by_letter || line.words.empty()) ? smoothstep((t - line.start) / std::max(0.04,config.fade_seconds)) :
             smoothstep((t - g.onset) / config.letter_fade_seconds);
         double a = base_alpha + (high_alpha - base_alpha) * p;
-        if(role == ColorRole::Concurrent || role == ColorRole::BackgroundVocal) a *= smoothstep((line.end - t) / config.layer_fade_seconds);
+        if(role == ColorRole::Concurrent || role == ColorRole::BackgroundVocal) { const double fade = std::max(0.01,std::min(config.layer_fade_seconds,(line.end - line.start) * 0.5)); a *= smoothstep((t - line.start) / fade) * smoothstep((line.end - t) / fade); }
         const double q = visible_count <= 1 ? 0.5 : static_cast<double>(gi) / (visible_count - 1);
         const auto& ts = config.line_transition_style;
         double reveal_alpha = 1.0;
@@ -794,7 +804,7 @@ double line_transition_progress(const LyricLine& line,double t,const Config& con
     if(config.line_transition_style == "none" || line.start < 0.0) return 1.0;
     const double elapsed = t - line.start;
     if(elapsed <= 0.0) return 0.0;
-    return transition_ease(elapsed / std::max(0.02,config.line_transition_seconds),config.line_transition_easing);
+    return transition_ease(elapsed / line_animation_seconds(line,config),config.line_transition_easing);
 }
 double transition_cell_alpha(const std::string& style,double progress,int row,int col,int top,int bottom,int left,int right,double soft_edge_cells) {
     if(progress >= 0.999 || style == "none" || style == "burst" || style == "wave") return 1.0;
@@ -1039,9 +1049,10 @@ void draw_wait_explosion(Screen& screen,int center,const Lyrics& lyrics,int line
 void draw_line_transition(Screen& screen,int center_row,const LyricLine& line,double t,const Config& config) {
     if((config.line_transition_style != "burst" && config.line_transition_style != "wave") || line.start < 0.0) return;
     const double elapsed = t - line.start;
-    if(elapsed < 0.0 || elapsed > config.line_transition_seconds) return;
-    const double p = std::clamp(elapsed / config.line_transition_seconds,0.0,1.0);
-    const double move = smootherstep(p);
+    const double seconds = line_animation_seconds(line,config);
+    if(elapsed < 0.0 || elapsed > seconds) return;
+    const double p = std::clamp(elapsed / seconds,0.0,1.0);
+    const double move = transition_ease(p,config.line_transition_easing);
     const double alpha = 1.0 - smoothstep(p);
     const int center_col = screen.cols() / 2 + 1;
     if(config.line_transition_style == "wave") {
@@ -1370,57 +1381,109 @@ Screen resize_transition_frame(const Screen& source,int cols,int rows) {
     }
     return resized;
 }
+Screen compose_loading_frame(const Config& config,TermSize size,Clock::time_point now) {
+    Screen screen(size.cols,size.rows);
+    Config loading_config = config;
+    loading_config.horizontal_padding = std::min(config.horizontal_padding,std::max(0,(size.cols - 15) / 2));
+    const std::string label = utf8_clip_cells("Loading lyrics…",std::max(1,size.cols - loading_config.horizontal_padding * 2));
+    const int width = text_cell_width(label);
+    const int left = (size.cols - width) / 2 + 1;
+    const int height = std::min(3,size.rows);
+    const int top = (size.rows - height) / 2 + 1;
+    draw_centered_row(screen,top,label,0.76,ColorRole::Status,loading_config);
+    const double phase = std::fmod(std::chrono::duration<double>(now.time_since_epoch()).count(),config.waiting_dot_period) / config.waiting_dot_period;
+    const int dots = std::min(3,(width + 1) / 2);
+    const int dots_left = left + (width - (dots * 2 - 1)) / 2;
+    for(int i = 0;i < dots && height > 1;++i) {
+        const double alpha = config.waiting_animation ? 0.30 + 0.65 * (std::sin(phase * 6.283185307179586 - i * 1.4) + 1.0) * 0.5 : 0.65;
+        draw_point(screen,top + height - 1,dots_left + i * 2,"•",alpha,config);
+    }
+    return screen;
+}
+Screen combine_transition_frames(const Screen& outgoing,const Screen& incoming,double progress,const Config& config) {
+    Screen result = animate_window_frame(outgoing,progress,false,config);
+    const Screen overlay = animate_window_frame(incoming,progress,true,config);
+    for(int row = 1;row <= result.rows();++row) for(int col = 1;col <= result.cols();++col) {
+        const Cell& cell = overlay.at(row,col);
+        if(!cell.continuation && cell.glyph != " " && !cell.glyph.empty()) result.put_brighter(row,col,cell.glyph,cell.style);
+    }
+    return result;
+}
 struct SongWindowTransition {
+    enum class Phase { Visible,Covering,Loading,Revealing };
+    Phase phase = Phase::Visible;
     std::uint64_t generation = 0;
     bool initialized = false;
-    bool outgoing = false;
-    bool incoming = false;
-    bool waiting = false;
     bool awaiting_track_change = false;
-    bool playback_observed = false;
-    std::string observed_track_key;
-    double observed_playback_current = 0.0;
-    double observed_playback_duration = 0.0;
-    Clock::time_point started = Clock::now();
+    Clock::time_point started{};
+    Clock::time_point status_since{};
+    std::string last_status;
+    Config effect;
     Screen previous{1,1};
     Screen old_frame{1,1};
-    Screen render(std::uint64_t next_generation,const Lyrics* lyrics,double t,const Playback& playback,const std::string& status,const Config& config,TermSize size,VisualState& visual,Clock::time_point now) {
-        if(!initialized) { initialized = true; generation = next_generation; }
-        else if(generation != next_generation) {
-            generation = next_generation;
-            if(awaiting_track_change) awaiting_track_change = false;
-            else { old_frame = previous; started = now; outgoing = true; }
-            incoming = false; waiting = true; visual.active_lane_for_line.clear(); visual.lyrics_key.clear();
+    std::optional<Lyrics> displayed_lyrics;
+    const Lyrics* displayed_source = nullptr;
+    std::uint64_t displayed_generation = 0;
+    double displayed_time = 0.0;
+    double displayed_reveal = 1.0;
+    Config displayed_effect;
+    Screen render(std::uint64_t next_generation,const Lyrics* lyrics,double t,const Playback& playback,const std::string& status,const Config& config,TermSize size,VisualState& visual,Clock::time_point now,double transport_position = -1.0) {
+        const double position = transport_position >= 0.0 ? transport_position : t;
+        const bool changed = initialized && generation != next_generation;
+        if(!initialized) { initialized = true; generation = next_generation; effect = config; phase = lyrics ? Phase::Visible : Phase::Loading; started = now; }
+        auto cover = [&] {
+            if(phase == Phase::Visible || phase == Phase::Revealing) { old_frame = previous; started = now; effect = config; phase = Phase::Covering; }
+            visual.active_lane_for_line.clear(); visual.lyrics_key.clear();
+        };
+        if(changed) { cover(); generation = next_generation; awaiting_track_change = false; }
+        if(phase == Phase::Visible && lyrics && !displayed_lyrics) { displayed_lyrics = *lyrics; displayed_source = lyrics; displayed_generation = generation; displayed_time = t; displayed_effect = config; }
+        const double end_lead = selected_song_style(config) == "none" ? 0.0 : config.song_transition_seconds * 0.5 * playback.rate;
+        if(phase == Phase::Visible && lyrics && playback.state == "playing" && playback.duration > 0.0 && position >= playback.duration - end_lead) { cover(); awaiting_track_change = true; }
+        if(playback.transition_pending) {
+            if(phase == Phase::Visible || phase == Phase::Revealing) {
+                if(previous.cols() != size.cols || previous.rows() != size.rows) {
+                    VisualState held_visual;
+                    previous = compose_frame(displayed_lyrics ? &*displayed_lyrics : nullptr,displayed_time,status,config,size,held_visual);
+                    if(displayed_reveal < 1.0) previous = combine_transition_frames(compose_loading_frame(config,size,now),previous,displayed_reveal,displayed_effect);
+                }
+                return previous;
+            }
         }
-        const double half = selected_song_style(config) == "none" ? 0.001 : config.song_transition_seconds * 0.5;
-        if(!outgoing && !waiting && !incoming && lyrics && playback.state == "playing" && playback.duration > 0.0 && t >= playback.duration - half) {
-            old_frame = previous; started = now; outgoing = true; waiting = true; awaiting_track_change = true; visual.active_lane_for_line.clear(); visual.lyrics_key.clear();
+        if(awaiting_track_change && !playback.transition_pending && !changed && (playback.duration <= 0.0 || position < playback.duration - end_lead - 0.05 || playback.state != "playing")) {
+            awaiting_track_change = false;
+            if(phase == Phase::Covering && (playback.state != "playing" || position < playback.duration - end_lead - 0.05)) { phase = Phase::Visible; if(displayed_lyrics) previous = compose_frame(&*displayed_lyrics,position,"",config,size,visual); }
         }
-        const std::string current_track_key = playback_track_key(playback);
-        const bool playback_reset = playback_observed && current_track_key == observed_track_key && playback.state == "playing" && observed_playback_duration >= 10.0 && observed_playback_current >= observed_playback_duration * 0.72 && t < 2.0;
-        if(playback_reset) {
-            outgoing = false; incoming = false; waiting = true; awaiting_track_change = true; started = now; previous = Screen(size.cols,size.rows); visual.active_lane_for_line.clear(); visual.lyrics_key.clear();
+        auto remember = [&] { if(lyrics && (displayed_source != lyrics || displayed_generation != generation || !displayed_lyrics)) { displayed_lyrics = *lyrics; displayed_source = lyrics; displayed_generation = generation; } displayed_time = t; displayed_reveal = 1.0; displayed_effect = effect; };
+        if(phase == Phase::Visible && lyrics) { remember(); previous = compose_frame(lyrics,t,status,config,size,visual); return previous; }
+        if(!lyrics && (phase == Phase::Visible || phase == Phase::Revealing)) phase = Phase::Loading;
+        if(status != last_status) { last_status = status; status_since = now; }
+        Screen loading = compose_loading_frame(config,size,now);
+        const bool problem = !status.empty() && status != "Loading lyrics…" && status != "Waiting for a song…";
+        if(!awaiting_track_change && !playback.transition_pending && ((problem && std::chrono::duration<double>(now - status_since).count() >= 0.35) || status == "Waiting for a song…")) loading = compose_frame(nullptr,t,status,config,size,visual);
+        const double half = selected_song_style(effect) == "none" ? 0.0 : effect.song_transition_seconds * 0.5;
+        if(phase == Phase::Covering) {
+            const double progress = half > 0.0 ? std::chrono::duration<double>(now - started).count() / half : 1.0;
+            if(progress < 1.0) {
+                if(old_frame.cols() != size.cols || old_frame.rows() != size.rows) {
+                    VisualState held_visual;
+                    old_frame = displayed_lyrics ? compose_frame(&*displayed_lyrics,displayed_time,"",config,size,held_visual) : compose_loading_frame(config,size,now);
+                    if(displayed_lyrics && displayed_reveal < 1.0) old_frame = combine_transition_frames(compose_loading_frame(config,size,now),old_frame,displayed_reveal,displayed_effect);
+                }
+                previous = combine_transition_frames(old_frame,loading,progress,effect);
+                return previous;
+            }
+            phase = Phase::Loading;
         }
-        if(!current_track_key.empty()) { playback_observed = true; observed_track_key = current_track_key; observed_playback_current = t; observed_playback_duration = playback.duration; }
-        if(outgoing) {
-            if(old_frame.cols() != size.cols || old_frame.rows() != size.rows) old_frame = resize_transition_frame(old_frame,size.cols,size.rows);
-            const double p = std::chrono::duration<double>(now - started).count() / half;
-            if(p < 1.0) { previous = animate_window_frame(old_frame,p,false,config); return previous; }
-            outgoing = false;
+        if(phase == Phase::Loading) {
+            if(awaiting_track_change || playback.transition_pending || !lyrics) { previous = std::move(loading); return previous; }
+            phase = Phase::Revealing; started = now;
         }
-        if(waiting && (awaiting_track_change || !lyrics)) {
-            const bool problem = !status.empty() && status != "Loading lyrics…" && status != "Waiting for a song…";
-            const double elapsed = std::chrono::duration<double>(now - started).count();
-            if(problem && elapsed > 2.0) previous = compose_frame(nullptr,t,status,config,size,visual);
-            else { const int dot = static_cast<int>(elapsed / config.waiting_dot_period) % 3; previous = compose_frame(nullptr,t,"Loading lyrics" + std::string(static_cast<size_t>(dot + 1),'.'),config,size,visual); }
-            return previous;
-        }
-        if(waiting && lyrics) { waiting = false; incoming = true; started = now; }
-        Screen current = compose_frame(lyrics,t,status,config,size,visual);
-        if(incoming) {
-            const double p = std::chrono::duration<double>(now - started).count() / half;
-            if(p < 1.0) current = animate_window_frame(current,p,true,config);
-            else incoming = false;
+        Screen current = lyrics ? compose_frame(lyrics,t,status,config,size,visual) : std::move(loading);
+        remember();
+        if(phase == Phase::Revealing) {
+            const double progress = half > 0.0 ? std::chrono::duration<double>(now - started).count() / half : 1.0;
+            if(progress < 1.0) { displayed_reveal = progress; current = combine_transition_frames(loading,current,progress,effect); }
+            else phase = Phase::Visible;
         }
         previous = current;
         return current;
@@ -1538,17 +1601,17 @@ int run_frontend(int argc,char** argv) {
             generation = shared.track_generation;
         }
         now = Clock::now();
-        double t = playback_position(playback,sample_time,now,clock_correction,config);
+        const double position = playback_position(playback,sample_time,now,clock_correction,config);
+        double t = position;
         t += static_cast<double>(config.sync_offset_ms) / 1000.0;
         if(playback.duration > 0.0) t = std::clamp(t,0.0,playback.duration);
         else t = std::max(0.0,t);
-        if(terminal.ansi()) presenter.present(song_window.render(generation,lyrics.get(),t,playback,status,config,size,visual_state,now));
-        else { static std::string last_plain_track; const std::string track = playback_track_key(playback); if(track != last_plain_track) { plain_last_index = -1000; last_plain_track = track; } render_plain_change(lyrics.get(),t,plain_last_index,status); }
-        const int active_fps = (have_playback && playback.state == "playing") ? config.fps : std::min(config.fps,15);
+        if(terminal.ansi()) { Screen frame = song_window.render(generation,lyrics.get(),t,playback,status,config,size,visual_state,now,position); if(playback.state == "paused") draw_pause_indicator(frame,config); presenter.present(std::move(frame)); }
+        else { static std::string last_plain_track; static bool was_paused = false; const std::string track = playback_track_key(playback); if(track != last_plain_track) { plain_last_index = -1000; last_plain_track = track; } if(playback.state == "paused" && !was_paused) std::cout << "⏸ Paused\n" << std::flush; if(playback.state != "paused" && was_paused) std::cout << "▶ Playing\n" << std::flush; was_paused = playback.state == "paused"; render_plain_change(lyrics.get(),t,plain_last_index,status); }
+        const int active_fps = (song_window.phase != SongWindowTransition::Phase::Visible || (have_playback && playback.state == "playing")) ? config.fps : std::min(config.fps,15);
         const auto frame_duration = std::chrono::microseconds(1000000 / std::max(1,active_fps));
-        next_frame += frame_duration;
+        next_frame = std::max(next_frame + frame_duration,Clock::now());
         std::this_thread::sleep_until(next_frame);
-        if(Clock::now() > next_frame + frame_duration * 4) next_frame = Clock::now();
     }
     shared.cv.notify_all();
     if(playback_thread.joinable()) playback_thread.join();

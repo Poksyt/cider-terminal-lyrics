@@ -1,4 +1,4 @@
-# Cider Terminal Lyrics 3.0
+# Cider Terminal Lyrics 3.2
 
 Terminal lyrics for Cider with word timing, overlapping vocal layers, configurable big fonts, and live configuration.
 
@@ -29,7 +29,7 @@ Start Cider before launching. `main.cpp` includes the backend and frontend imple
 
 ## Configuration
 
-Run `cider-lyrics --config` to find your active settings. The bundled `config.example.ini` is a reference, not the automatically loaded file. Change your active config and save; settings reload while the program runs. Existing values are preserved. Use `--init-config` to create default settings, `--probe` to check Cider connectivity, or `--terminal-size` to inspect the viewport.
+Run `cider-lyrics --config` to find your active settings. The bundled `config.example.ini` is a reference, not the automatically loaded file. Change your active config and save; settings reload while the program runs. Existing values are preserved. RGB values use one shared 0–255 range note instead of a comment before every channel; the active config is rewritten with that cleanup on startup. Use `--init-config` to create default settings, `--probe` to check Cider connectivity, or `--terminal-size` to inspect the viewport.
 
 Leave `apptoken` blank to request authorization in Cider, or supply a token with `playback` and `lyrics` scopes. No pause, play or seek commands are sent to repair synchronization.
 
@@ -70,8 +70,9 @@ The layout and renderer share glyph dimensions, wrapping and height calculations
 
 The backend reads track/state information from `GET /api/v2/playback` and obtains the clock position from `GET /api/v2/playback/time`, as documented in the supplied Cider API reference. If the time endpoint is unavailable or returns an invalid payload, the combined response is used as a fallback.
 
-During the configurable track-change settling window, fresh clock observations replace the previous anchor directly. Lyric payload IDs are no longer compared to playback IDs: Cider can expose a library ID for playback and a catalog ID for the same lyric. Repeated identical running timestamps no longer reset the render clock every poll. Metadata-only track identity excludes duration, so a changing duration does not repeatedly reset the song. Playback pauses and stops still freeze the clock immediately when observed. The lyric worker uses the latest duration when normalizing a fetched lyric payload.
+New tracks, seeks, and pause/resume events re-anchor the clock. Small timing corrections decay smoothly between observations without stepping animations backward. Repeated running timestamps do not reset the render clock every poll, and the original sample time is retained if the dedicated time request fails. The track-change window controls fast polling. Lyric payload IDs are never compared to playback IDs: Cider can expose library and catalog IDs for the same song. Metadata-only identity excludes duration.
 
+The backend confirms changed metadata before replacing the song. A clock reset at the end of the track is held while metadata catches up; a confirmed repeat reuses the existing lyrics. An unchanged response for the immediately previous song stays rejected instead of becoming acceptable after a timeout. Reused lyric IDs do not block different lyric content, and entries from earlier tracks are not a permanent rejection list. Confirmed metadata identifying the same recording can retain its lyrics across changing playback IDs. Empty successful lyric responses show “No lyrics available” instead of an endless loading message. Requests for a skipped track are cancelled while waiting for a response, and responses that arrive before their track metadata trigger fast retries. The last eight loaded tracks are cached so revisiting them can use their existing lyrics immediately.
 ```ini
 sync_poll_ms=50
 sync_sample_point=response
@@ -86,25 +87,18 @@ If both Cider endpoints report stale time or an incorrect state, or the lyric pr
 
 ## Song transitions
 
-When the track changes, the entire previous viewport animates out. The display stays quiet while new lyrics load; the new viewport animates in after lyrics arrive. The transition uses wall-clock time, so delayed lyric fetching does not consume the entrance animation. A second skip during an unfinished transition starts again from the currently displayed frame. The animation also adapts if the terminal is resized.
+The previous viewport transitions into a centered “Loading lyrics…” message with three smoothly pulsing dots. Its label and dots share one centered layout, including narrow windows, and stay fixed as the dots animate. Once valid lyrics are ready, the same selected effect reveals the new viewport and removes the loading message. Old and new song frames are never mixed. During slow loading, the indicator continues using wall-clock time.
 
 ```ini
 song_transition_style=match
 song_transition_seconds=0.70
 ```
 
-`match` (the default) uses `line_transition_style` for the whole window. With the default `line_transition_style=burst`, it becomes an explosion across the viewport. You can instead choose `none`, `fade`, `explode`, `grow`, `swipe_left`, `swipe_right`, `slide_left`, `slide_right`, `slide_up`, `slide_down`, `dissolve`, `ripple`, or `curtain`. The duration covers both exit and entrance; each takes half. The active lyrics continue to use their own existing animation. Live config reload applies to the next transition.
+`match` uses `line_transition_style` for the whole window. The default line `burst` becomes a radial window explosion. Other choices are `none`, `fade`, `explode`, `grow`, `swipe_left`, `swipe_right`, `slide_left`, `slide_right`, `slide_up`, `slide_down`, `dissolve`, `ripple`, and `curtain`. The duration covers entrance to loading and reveal of the next song, with half for each. `none` switches immediately when valid content is ready.
 
-## Whole-window song transitions
+At a natural song ending, cover starts during the final half of the transition duration, adjusted for playback rate. It uses the transport clock independently of the lyric sync offset. A seek away from the end cancels the wait for another track. Manual skips use the same cover, loading, and reveal sequence as automatic song changes. A skip while paused keeps the lyrics covered until the new track is confirmed and its lyrics arrive. Paused playback displays a pause symbol, keeps the lyric clock and line animations still, and redraws the saved lyric at the correct position if pausing or seeking cancels an end-of-track cover. An unconfirmed metadata change briefly holds the last frame; a single inconsistent response cannot start a window animation. Repeated skips while already covered keep the existing cover instead of restarting it. Held frames and outgoing lyrics reflow from their saved lyric data when resized instead of cropping a saved screen. Windows viewport detection queries the output console handle first and opens a fresh fallback handle if necessary. Resizing is supported throughout, and style or duration changes apply to the next transition. Whole-window transitions and the loading indicator retain the configured frame rate while playback is paused.
 
-On a confirmed skip or automatic song change, a cover effect hides the old viewport completely. At the end of a track, it starts covering during the last half of the configured transition duration. If Cider resets the playback clock before the cover finishes, the old frame is hidden immediately so its first lyric line cannot flash at the top. The display stays covered while new lyrics load, showing an animated “Loading lyrics” message with moving dots, then uncovers the new frame. The two song frames are never drawn together. A temporary old lyric response from Cider's warm cache is held for up to two seconds while fresh lyrics arrive. A brief fetch error on the same track keeps the lyrics already shown. If loading returns a persistent error, the message appears after a short delay.
-
-```ini
-song_transition_style=match
-song_transition_seconds=0.70
-```
-
-`match` uses `line_transition_style` across the entire window. The default line `burst` becomes a window explosion. You can select `none`, `fade`, `explode`, `grow`, `swipe_left`, `swipe_right`, `slide_left`, `slide_right`, `slide_up`, `slide_down`, `dissolve`, `ripple`, or `curtain` independently. The time setting covers cover and uncover together. `fade` dims to a clear screen and brightens the new lyrics; directional styles cover cells in a sweep, and `explode` uses a radial mask. Lyric glyphs stay in their cells during the cover, avoiding scattered remnants. If lyric loading is slow, uncover waits and still plays at full length when the new content is ready. One transient empty track response or a single inconsistent new metadata observation does not trigger an animation. Repeated skips and terminal resize during a transition are supported. Animations require an ANSI capable terminal.
+Main-line and layered animations follow the playback clock. Short lines limit entrance duration so the effect finishes while the line is still active. Layer entrances and exits use the same bounded fade duration. Particle movement follows the selected easing, and overlapping wide Unicode characters clear their old continuation cells. Opaque-background fades blend toward the configured background color. Animations require an ANSI-capable terminal.
 
 ## Layer animation
 
