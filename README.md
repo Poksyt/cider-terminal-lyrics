@@ -96,9 +96,3 @@ layer_fade_seconds=0.16
 ```
 
 Layer styles: `none`, `explode`, `grow`, `dissolve`, `slide_left`, `slide_right`, `slide_up`, `slide_down`, `wave`, `burst`, `swipe_left`, `swipe_right`, `ripple`, `curtain`. The main lyric uses the independent `line_transition_style` setting. Both follow the playback clock.
-
-## Verification
-
-Linux GCC compilation and local checks cover fractional scales, font dimensions, viewport resize, wrapping, config persistence, repeated timestamps, pause/resume, seeks, slow responses, mismatched library/catalog IDs, and track handoff without pause/play. The handoff scenario deliberately returns an old position in the combined playback response and the new position in the dedicated time response.
-
-Live Cider audio alignment, Windows/macOS execution, and CMake execution were not available in the build environment. No test sources, headers or compiled binaries are shipped.
