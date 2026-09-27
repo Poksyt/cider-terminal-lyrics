@@ -422,8 +422,12 @@ void draw_centered_row(Screen& screen,int row,const std::string& text,double alp
     }
 }
 void draw_pause_indicator(Screen& screen,const Config& config) {
-    const int right = std::max(1,screen.cols() - std::min(config.horizontal_padding,screen.cols() - 1));
-    screen.put(1,right,"⏸",style_for_alpha(0.82,ColorRole::Status,config));
+    const int padding = std::min(config.horizontal_padding,std::max(0,(screen.cols() - 1) / 2));
+    const std::string label = utf8_clip_cells("⏸ Paused",std::max(1,screen.cols() - padding));
+    const int left = std::max(1,screen.cols() - padding - text_cell_width(label) + 1);
+    const CellStyle style = style_for_alpha(0.90,ColorRole::Status,config);
+    int col = left;
+    for(const auto& glyph : utf8_units(label)) { screen.put(1,col,glyph,style); col += std::max(1,unicode_cell_width(glyph)); }
 }
 bool visible_line(const LyricLine& line) {
     return !line.empty && !trim(line.text).empty();
@@ -1436,10 +1440,11 @@ struct SongWindowTransition {
             visual.active_lane_for_line.clear(); visual.lyrics_key.clear();
         };
         if(changed) { cover(); generation = next_generation; awaiting_track_change = false; }
+        if(playback.track_change_pending && !changed && phase != Phase::Covering && phase != Phase::Loading) { cover(); awaiting_track_change = true; }
         if(phase == Phase::Visible && lyrics && !displayed_lyrics) { displayed_lyrics = *lyrics; displayed_source = lyrics; displayed_generation = generation; displayed_time = t; displayed_effect = config; }
         const double end_lead = selected_song_style(config) == "none" ? 0.0 : config.song_transition_seconds * 0.5 * playback.rate;
         if(phase == Phase::Visible && lyrics && playback.state == "playing" && playback.duration > 0.0 && position >= playback.duration - end_lead) { cover(); awaiting_track_change = true; }
-        if(playback.transition_pending) {
+        if(playback.transition_pending && !playback.track_change_pending) {
             if(phase == Phase::Visible || phase == Phase::Revealing) {
                 if(previous.cols() != size.cols || previous.rows() != size.rows) {
                     VisualState held_visual;
