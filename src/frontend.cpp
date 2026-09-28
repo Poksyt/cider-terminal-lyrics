@@ -622,15 +622,37 @@ std::array<std::string,5> block_pattern(char input) {
         case '.': return {"000","000","000","000","010"};
         case ',': return {"000","000","000","010","100"};
         case '\'': return {"010","010","000","000","000"};
+        case '"': return {"101","101","000","000","000"};
+        case '`': return {"100","010","000","000","000"};
         case '!': return {"010","010","010","000","010"};
         case '?': return {"110","001","010","000","010"};
         case '-': return {"000","000","111","000","000"};
+        case '\x01': return {"000","000","111","000","000"};
+        case '\x02': return {"000","000","000","000","111"};
+        case '+': return {"000","010","111","010","000"};
+        case '=': return {"000","111","000","111","000"};
+        case '_': return {"000","000","000","000","111"};
+        case '*': return {"101","010","111","010","101"};
+        case '#': return {"101","111","101","111","101"};
+        case '%': return {"101","001","010","100","101"};
+        case '@': return {"111","101","111","100","111"};
+        case '$': return {"011","110","010","011","110"};
+        case '^': return {"010","101","000","000","000"};
+        case '~': return {"000","011","110","000","000"};
         case ':': return {"000","010","000","010","000"};
         case ';': return {"000","010","000","010","100"};
         case '/': return {"001","001","010","100","100"};
+        case '\\': return {"100","100","010","001","001"};
         case '&': return {"010","101","010","101","011"};
         case '(': return {"010","100","100","100","010"};
         case ')': return {"010","001","001","001","010"};
+        case '[': return {"110","100","100","100","110"};
+        case ']': return {"011","001","001","001","011"};
+        case '{': return {"011","010","110","010","011"};
+        case '}': return {"110","010","011","010","110"};
+        case '<': return {"001","010","100","010","001"};
+        case '>': return {"100","010","001","010","100"};
+        case '|': return {"010","010","010","010","010"};
         default:  return {"000","000","000","000","000"};
     }
 }
@@ -673,24 +695,49 @@ std::vector<std::string> font_pattern(char input,const Config& config) {
         case '7': return {"11111","00001","00010","00100","01000","01000","01000"};
         case '8': return {"01110","10001","10001","01110","10001","10001","01110"};
         case '9': return {"01110","10001","10001","01111","00001","00001","01110"};
+        case '"': return {"01010","01010","01010","00000","00000","00000","00000"};
+        case '\x01': return {"00000","00000","00000","11111","00000","00000","00000"};
+        case '\x02': return {"00000","00000","00000","00000","00000","00000","10101"};
         default: { const auto punctuation_pattern = block_pattern(input); std::vector<std::string> result(7,std::string(5,'0')); for(size_t y = 0;y < punctuation_pattern.size();++y) result[y + 1].replace(1,3,punctuation_pattern[y]); return result; }
     }
 }
+char big_font_glyph_char(const std::string& text) {
+    if(text.empty()) return 0;
+    const uint32_t cp = utf8_codepoint(text);
+    if(cp < 128) { const unsigned char c = static_cast<unsigned char>(cp); return std::isalnum(c) || std::string(" .,\'\"!?-:;/&()+*#%@\\[]{}<>|=_$^~`").find(static_cast<char>(c)) != std::string::npos ? static_cast<char>(c) : 0; }
+    if(cp == 0x00A0 || cp_in(cp,0x2000,0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000) return ' ';
+    if(cp == 0x00AB || cp == 0x00BB || cp == 0x201C || cp == 0x201D || cp == 0x201E || cp == 0x201F || cp == 0x2033) return '"';
+    if(cp == 0x2018 || cp == 0x2019 || cp == 0x201A || cp == 0x201B || cp == 0x02BC || cp == 0x2032) return '\'';
+    if(cp == 0x2014 || cp == 0x2015) return '\x01';
+    if(cp_in(cp,0x2010,0x2013) || cp == 0x2212 || cp == 0x00AD) return '-';
+    if(cp == 0x2026) return '\x02';
+    if(cp == 0x00B7 || cp == 0x2024) return '.';
+    if(cp == 0x2022) return '*';
+    if(cp == 0x00A1) return '!';
+    if(cp == 0x00BF) return '?';
+    if(cp_in(cp,0x00C0,0x00C5) || cp_in(cp,0x00E0,0x00E5)) return 'A';
+    if(cp == 0x00C7 || cp == 0x00E7) return 'C';
+    if(cp_in(cp,0x00C8,0x00CB) || cp_in(cp,0x00E8,0x00EB)) return 'E';
+    if(cp_in(cp,0x00CC,0x00CF) || cp_in(cp,0x00EC,0x00EF)) return 'I';
+    if(cp == 0x00D1 || cp == 0x00F1) return 'N';
+    if(cp_in(cp,0x00D2,0x00D6) || cp_in(cp,0x00F2,0x00F6) || cp == 0x00D8 || cp == 0x00F8) return 'O';
+    if(cp_in(cp,0x00D9,0x00DC) || cp_in(cp,0x00F9,0x00FC)) return 'U';
+    if(cp == 0x00DD || cp == 0x00FD || cp == 0x00FF || cp == 0x0178) return 'Y';
+    return 0;
+}
 bool big_font_safe_glyph(const TimedGlyph& glyph) {
-    if(glyph.text == " ") return true;
-    if(glyph.text.size() != 1) return false;
-    const unsigned char c = static_cast<unsigned char>(glyph.text[0]);
-    return c < 128 && (std::isalnum(c) || std::string(".,'!?-:;/&()").find(static_cast<char>(c)) != std::string::npos);
+    return big_font_glyph_char(glyph.text) != 0;
 }
 std::vector<TimedGlyph> sanitize_big_font_glyphs(const std::vector<TimedGlyph>& input) {
     std::vector<TimedGlyph> out;
     out.reserve(input.size());
     for(const auto& glyph : input) {
-        if(glyph.text == " ") {
-            if(!out.empty() && out.back().text != " ") out.push_back(glyph);
+        const char projected = big_font_glyph_char(glyph.text);
+        if(projected == ' ') {
+            if(!out.empty() && out.back().text != " ") { out.push_back(glyph); out.back().text = " "; }
             continue;
         }
-        if(big_font_safe_glyph(glyph)) out.push_back(glyph);
+        if(projected) { out.push_back(glyph); out.back().text.assign(1,projected); }
     }
     while(!out.empty() && out.back().text == " ") out.pop_back();
     return out;
@@ -759,7 +806,7 @@ size_t source_big_glyphs(const LyricLine& line) {
     size_t count = 0;
     assert(line.text.empty() || !line.glyphs.empty());
     const auto& schedule = line.glyphs;
-    for(const auto& glyph:schedule) if(glyph.text != " " && big_font_safe_glyph(glyph)) ++count;
+    for(const auto& glyph:schedule) { const char projected = big_font_glyph_char(glyph.text); if(projected && projected != ' ') ++count; }
     return count;
 }
 Config compute_fitted_font_config(const LyricLine& line,const Config& config,int cols,int rows) {
@@ -1685,4 +1732,3 @@ int run_frontend(int argc,char** argv) {
     return 0;
 }
 }
-
