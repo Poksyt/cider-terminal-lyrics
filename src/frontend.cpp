@@ -1,7 +1,12 @@
-#ifdef CIDER_APPLICATION_BUILD
+#ifndef CIDER_APPLICATION_BUILD
+#define CIDER_DECLARATIONS_ONLY
+#include "backend.cpp"
+#undef CIDER_DECLARATIONS_ONLY
+#endif
 #include <cstdio>
 #include <cassert>
 namespace cider {
+bool g_basic_ansi = false;
 struct TermSize {
     int cols = 80;
     int rows = 24;
@@ -19,8 +24,8 @@ std::optional<TermSize> terminal_size_from_handle(HANDLE h) {
         if(view_cols > 0) out.cols = view_cols;
         if(view_rows > 0) out.rows = view_rows;
     } else return std::nullopt;
-    out.cols = std::max(1,out.cols);
-    out.rows = std::max(1,out.rows);
+    out.cols = std::clamp(out.cols,1,512);
+    out.rows = std::clamp(out.rows,1,256);
     return out;
 }
 #endif
@@ -40,8 +45,8 @@ TermSize terminal_size() {
             break;
         }
     }
-    out.cols = std::max(1,out.cols);
-    out.rows = std::max(1,out.rows);
+    out.cols = std::clamp(out.cols,1,512);
+    out.rows = std::clamp(out.rows,1,256);
 #endif
     return out;
 }
@@ -49,6 +54,7 @@ class Terminal {
 public:
     explicit Terminal(const Config& config) : alternate_screen_(config.alternate_screen),use_terminal_background_(config.use_terminal_background),background_r_(config.background_r),background_g_(config.background_g),background_b_(config.background_b) {
 #ifdef _WIN32
+        old_input_cp_ = GetConsoleCP(); old_output_cp_ = GetConsoleOutputCP();
         SetConsoleOutputCP(CP_UTF8);
         SetConsoleCP(CP_UTF8);
         h_ = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -61,11 +67,18 @@ public:
         const char* term = std::getenv("TERM");
         ansi_ = isatty(STDOUT_FILENO) && !(term && std::string(term) == "dumb");
 #endif
+        if(config.terminal_mode == "plain") ansi_ = false;
+        g_basic_ansi = config.terminal_mode == "basic";
+#ifndef _WIN32
+        if(config.terminal_mode == "auto") { const char* color = std::getenv("COLORTERM"); g_basic_ansi = !color || (std::string(color) != "truecolor" && std::string(color) != "24bit"); }
+#endif
+        if(g_basic_ansi) alternate_screen_ = false;
         if(ansi_) {
             std::string init;
             if(alternate_screen_) init += "\x1b[?1049h";
             init += "\x1b[0m";
             if(use_terminal_background_) init += "\x1b[49m";
+            else if(g_basic_ansi) init += "\x1b[40m";
             else init += "\x1b[48;2;" + std::to_string(background_r_) + ';' + std::to_string(background_g_) + ';' + std::to_string(background_b_) + 'm';
             init += "\x1b[?7l\x1b[?25l\x1b[2J\x1b[H";
             std::cout.write(init.data(),static_cast<std::streamsize>(init.size()));
@@ -74,26 +87,28 @@ public:
     }
     ~Terminal() {
         if(ansi_) {
-            std::string done = "\x1b[?2026l\x1b[0m\x1b[?7h\x1b[?25h";
+            std::string done = g_basic_ansi ? "\x1b[0m\x1b[?7h\x1b[?25h" : "\x1b[?2026l\x1b[0m\x1b[?7h\x1b[?25h";
             if(alternate_screen_) done += "\x1b[?1049l";
             std::cout.write(done.data(),static_cast<std::streamsize>(done.size()));
             std::cout.flush();
         }
 #ifdef _WIN32
         if(h_ != INVALID_HANDLE_VALUE && old_mode_) SetConsoleMode(h_,*old_mode_);
+        if(old_input_cp_) SetConsoleCP(old_input_cp_);
+        if(old_output_cp_) SetConsoleOutputCP(old_output_cp_);
 #endif
     }
     bool ansi() const { return ansi_; }
     void apply_config(const Config& config) {
         if(!ansi_) return;
-        if(config.alternate_screen != alternate_screen_) {
+        if((config.alternate_screen && !g_basic_ansi) != alternate_screen_) {
             std::string seq;
-            if(config.alternate_screen) seq += "\x1b[?1049h";
+            if(config.alternate_screen && !g_basic_ansi) seq += "\x1b[?1049h";
             else seq += "\x1b[?1049l";
             seq += "\x1b[2J\x1b[H\x1b[?25l";
             std::cout.write(seq.data(),static_cast<std::streamsize>(seq.size()));
             std::cout.flush();
-            alternate_screen_ = config.alternate_screen;
+            alternate_screen_ = config.alternate_screen && !g_basic_ansi;
         }
         use_terminal_background_ = config.use_terminal_background;
         background_r_ = config.background_r;
@@ -106,6 +121,7 @@ private:
     bool use_terminal_background_ = true;
     int background_r_ = 0,background_g_ = 0,background_b_ = 0;
 #ifdef _WIN32
+    UINT old_input_cp_ = 0,old_output_cp_ = 0;
     HANDLE h_ = INVALID_HANDLE_VALUE;
     std::optional<DWORD> old_mode_;
 #endif
@@ -114,9 +130,9 @@ uint32_t utf8_codepoint(const std::string& u) {
     if(u.empty()) return 0;
     const auto* p = reinterpret_cast<const unsigned char*>(u.data());
     if(p[0] < 0x80) return p[0];
-    if((p[0] & 0xE0) == 0xC0 && u.size() >= 2) return ((p[0] & 0x1F) << 6) | (p[1] & 0x3F);
-    if((p[0] & 0xF0) == 0xE0 && u.size() >= 3) return ((p[0] & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
-    if((p[0] & 0xF8) == 0xF0 && u.size() >= 4) return ((p[0] & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+    if((p[0] & 0xE0) == 0xC0 && u.size() >= 2) return static_cast<uint32_t>(((p[0] & 0x1F) << 6) | (p[1] & 0x3F));
+    if((p[0] & 0xF0) == 0xE0 && u.size() >= 3) return static_cast<uint32_t>(((p[0] & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F));
+    if((p[0] & 0xF8) == 0xF0 && u.size() >= 4) return static_cast<uint32_t>(((p[0] & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F));
     return p[0];
 }
 bool cp_in(uint32_t cp,uint32_t a,uint32_t b) { return cp >= a && cp <= b; }
@@ -211,7 +227,7 @@ CellStyle style_for_alpha(double alpha,ColorRole role,const Config& config) {
 }
 class Screen {
 public:
-    Screen(int cols,int rows) : cols_(std::max(1,cols)),rows_(std::max(1,rows)),cells_(static_cast<size_t>(cols_) * rows_) {}
+    Screen(int cols,int rows) : cols_(std::clamp(cols,1,512)),rows_(std::clamp(rows,1,256)),cells_(static_cast<size_t>(cols_) * static_cast<size_t>(rows_)) {}
     int cols() const { return cols_; }
     int rows() const { return rows_; }
     const Cell& at(int row,int col) const { return cells_[index(row,col)]; }
@@ -257,12 +273,13 @@ public:
         return put(row,col,glyph,style);
     }
 private:
-    size_t index(int row,int col) const { return static_cast<size_t>(row - 1) * cols_ + static_cast<size_t>(col - 1); }
+    size_t index(int row,int col) const { return static_cast<size_t>(row - 1) * static_cast<size_t>(cols_) + static_cast<size_t>(col - 1); }
     int cols_ = 1,rows_ = 1;
     std::vector<Cell> cells_;
 };
 std::string ansi_style(const CellStyle& s,bool use_terminal_background,int bg_r,int bg_g,int bg_b) {
     char buffer[48];
+    if(g_basic_ansi) { const int bright = std::max({s.r,s.g,s.b}) >= 160 ? 60 : 0; const int fg = (s.r >= 96 ? 1 : 0) | (s.g >= 96 ? 2 : 0) | (s.b >= 96 ? 4 : 0); const int bg = (bg_r >= 96 ? 1 : 0) | (bg_g >= 96 ? 2 : 0) | (bg_b >= 96 ? 4 : 0); std::snprintf(buffer,sizeof(buffer),"\x1b[%d;%d;%dm",s.bold ? 1 : 22,30 + bright + fg,use_terminal_background ? 49 : 40 + bg); return buffer; }
     if(use_terminal_background) std::snprintf(buffer,sizeof(buffer),"\x1b[%d;38;2;%d;%d;%d;49m",s.bold ? 1 : 22,s.r,s.g,s.b);
     else std::snprintf(buffer,sizeof(buffer),"\x1b[%d;38;2;%d;%d;%d;48;2;%d;%d;%dm",s.bold ? 1 : 22,s.r,s.g,s.b,bg_r,bg_g,bg_b);
     return std::string(buffer);
@@ -270,7 +287,8 @@ std::string ansi_style(const CellStyle& s,bool use_terminal_background,int bg_r,
 std::string ansi_blank_style(bool use_terminal_background,int bg_r,int bg_g,int bg_b) {
     if(use_terminal_background) return "\x1b[0m\x1b[49m";
     char buffer[48];
-    std::snprintf(buffer,sizeof(buffer),"\x1b[0;48;2;%d;%d;%dm",bg_r,bg_g,bg_b);
+    if(g_basic_ansi) std::snprintf(buffer,sizeof(buffer),"\x1b[0;%dm",40 + (bg_r >= 96 ? 1 : 0) + (bg_g >= 96 ? 2 : 0) + (bg_b >= 96 ? 4 : 0));
+    else std::snprintf(buffer,sizeof(buffer),"\x1b[0;48;2;%d;%d;%dm",bg_r,bg_g,bg_b);
     return std::string(buffer);
 }
 std::string selected_song_style(const Config& config) {
@@ -300,7 +318,7 @@ Screen animate_window_frame(const Screen& source,double progress,bool incoming,c
         else if(style == "slide_up") coverage = smoothstep((p * 1.08 - ny) / 0.08);
         else if(style == "slide_down") coverage = smoothstep((p * 1.08 - (1.0 - ny)) / 0.08);
         else if(style == "dissolve") {
-            std::uint32_t hash = static_cast<std::uint32_t>(row * 73856093u) ^ static_cast<std::uint32_t>(col * 19349663u);
+            std::uint32_t hash = static_cast<std::uint32_t>(row) * 73856093u ^ static_cast<std::uint32_t>(col) * 19349663u;
             hash ^= hash >> 13; hash *= 1274126177u; hash ^= hash >> 16;
             coverage = smoothstep((p * 1.12 - (hash & 65535u) / 65535.0) / 0.12);
         }
@@ -321,7 +339,7 @@ public:
     explicit DiffPresenter(const Config& config) { configure(config); }
     void configure(const Config& config) {
         const bool background_changed = use_terminal_background_ != config.use_terminal_background || background_r_ != config.background_r || background_g_ != config.background_g || background_b_ != config.background_b;
-        sync_ = config.synchronized_output;
+        sync_ = config.synchronized_output && !g_basic_ansi;
         use_terminal_background_ = config.use_terminal_background;
         background_r_ = config.background_r;
         background_g_ = config.background_g;
@@ -510,7 +528,7 @@ void draw_progressive_normal_row(Screen& screen,int row,const LyricLine& line,do
         const double p = (glyph_focus_alpha(line,g,t,config) - config.focus_dim_alpha) / (1.0 - config.focus_dim_alpha);
         double a = base_alpha + (high_alpha - base_alpha) * p;
         if(role == ColorRole::Concurrent || role == ColorRole::BackgroundVocal) { const double fade = std::max(0.01,std::min(config.layer_fade_seconds,(line.end - line.start) * 0.5)); a *= smoothstep((t - line.start) / fade) * smoothstep((line.end - t) / fade); }
-        const double q = visible_count <= 1 ? 0.5 : static_cast<double>(gi) / (visible_count - 1);
+        const double q = visible_count <= 1 ? 0.5 : static_cast<double>(gi) / static_cast<double>(visible_count - 1);
         const auto& ts = config.line_transition_style;
         double reveal_alpha = 1.0;
         if(tr < 0.999) {
@@ -531,7 +549,7 @@ void draw_progressive_normal_row(Screen& screen,int row,const LyricLine& line,do
         if(reveal_alpha > 0.008 && g.text != " ") {
             const double explosion = ts == "explode" ? std::sin(tr * 3.141592653589793) * (1.0 - tr) : 0.0;
             const double spread = ts == "explode" ? tr : 1.0;
-            const double angle = (gi + 1) * 2.399963229728653;
+            const double angle = static_cast<double>(gi + 1) * 2.399963229728653;
             const double tx = final_start_col + width * 0.5 + (final_col - final_start_col - width * 0.5) * spread + col_shift + std::cos(angle) * config.layer_explode_columns * explosion;
             const double ty = row + row_shift + std::sin(angle) * config.layer_explode_rows * explosion;
             const bool sliding = ts == "explode" || ts == "slide_left" || ts == "slide_right" || ts == "slide_up" || ts == "slide_down";
@@ -810,7 +828,7 @@ const std::vector<std::vector<std::string>>& scaled_font_pattern(char c,const Co
     const int bits[4][2] = {{0,3},{1,4},{2,5},{6,7}};
     for(int y = 0;y < layout.glyph_height;++y) for(int x = 0;x < layout.glyph_width;++x) {
         if(integral) {
-            if(source[static_cast<size_t>(y / layout.scale_y)][static_cast<size_t>(x / layout.scale_x)] == '1') result[y][x] = "█";
+            if(source[static_cast<size_t>(y / layout.scale_y)][static_cast<size_t>(x / layout.scale_x)] == '1') result[static_cast<size_t>(y)][static_cast<size_t>(x)] = "█";
             continue;
         }
         unsigned mask = 0;
@@ -820,10 +838,10 @@ const std::vector<std::vector<std::string>>& scaled_font_pattern(char c,const Co
             const double right = (x + (dx + 1) * 0.5) / layout.scale_x;
             const double bottom = (y + (dy + 1) * 0.25) / layout.scale_y;
             double covered = 0.0;
-            for(int py = std::max(0,static_cast<int>(std::floor(top)));py < std::min(layout.height,static_cast<int>(std::ceil(bottom)));++py) for(int px = std::max(0,static_cast<int>(std::floor(left)));px < std::min(layout.width,static_cast<int>(std::ceil(right)));++px) if(source[py][px] == '1') covered += std::max(0.0,std::min(right,px + 1.0) - std::max(left,static_cast<double>(px))) * std::max(0.0,std::min(bottom,py + 1.0) - std::max(top,static_cast<double>(py)));
+            for(int py = std::max(0,static_cast<int>(std::floor(top)));py < std::min(layout.height,static_cast<int>(std::ceil(bottom)));++py) for(int px = std::max(0,static_cast<int>(std::floor(left)));px < std::min(layout.width,static_cast<int>(std::ceil(right)));++px) if(source[static_cast<size_t>(py)][static_cast<size_t>(px)] == '1') covered += std::max(0.0,std::min(right,px + 1.0) - std::max(left,static_cast<double>(px))) * std::max(0.0,std::min(bottom,py + 1.0) - std::max(top,static_cast<double>(py)));
             if(covered / ((right - left) * (bottom - top)) >= 0.25) mask |= 1u << bits[dy][dx];
         }
-        if(mask) append_utf8(result[y][x],0x2800u + mask);
+        if(mask) append_utf8(result[static_cast<size_t>(y)][static_cast<size_t>(x)],0x2800u + mask);
     }
     return cache.emplace(c,std::move(result)).first->second;
 }
@@ -856,7 +874,7 @@ double transition_cell_alpha(const std::string& style,double progress,int row,in
         return edge_alpha(progress - d,soft_x * 2.0);
     }
     if(style == "dissolve") {
-        std::uint32_t x = static_cast<std::uint32_t>(row * 73856093u) ^ static_cast<std::uint32_t>(col * 19349663u);
+        std::uint32_t x = static_cast<std::uint32_t>(row) * 73856093u ^ static_cast<std::uint32_t>(col) * 19349663u;
         x ^= x >> 13; x *= 1274126177u; x ^= x >> 16;
         const double threshold = (x & 0xffffu) / 65535.0;
         const double soft = std::max(0.04,std::min(0.30,soft_edge_cells * 0.04));
@@ -922,7 +940,7 @@ int draw_big_focus(Screen& screen,int top,const LyricLine& line,double t,const C
             for(int py = 0;py < layout.glyph_height;++py) {
                 const int final_row = y + py;
                 for(int px = 0;px < layout.glyph_width;++px) {
-                    if(pat[py][px].empty()) continue;
+                    if(pat[static_cast<size_t>(py)][static_cast<size_t>(px)].empty()) continue;
                     const int final_col = gx + px;
                     const double mask_alpha = transition_cell_alpha(style_name,tr,final_row,final_col,box_top,box_bottom,box_left,box_right,config.transition_soft_edge_cells);
                     if(mask_alpha < 0.01) continue;
@@ -933,7 +951,7 @@ int draw_big_focus(Screen& screen,int top,const LyricLine& line,double t,const C
                         const int row = static_cast<int>(std::lround(ty));
                         const int col = static_cast<int>(std::lround(tx));
                         const CellStyle st = style_for_alpha(alpha * mask_alpha,ColorRole::Focus,config);
-                        if(row >= 1 && row <= screen.rows() && col >= 1 && col <= screen.cols()) screen.put(row,col,pat[py][px],st);
+                        if(row >= 1 && row <= screen.rows() && col >= 1 && col <= screen.cols()) screen.put(row,col,pat[static_cast<size_t>(py)][static_cast<size_t>(px)],st);
                     } else {
                         const int x0 = static_cast<int>(std::floor(tx));
                         const int y0 = static_cast<int>(std::floor(ty));
@@ -953,7 +971,7 @@ int draw_big_focus(Screen& screen,int top,const LyricLine& line,double t,const C
                             const double weighted = alpha * mask_alpha * std::clamp(factor,0.0,1.0);
                             const CellStyle st = style_for_alpha(weighted,ColorRole::Focus,config);
                             const int row = y0 + tap.dy,col = x0 + tap.dx;
-                            if(row >= 1 && row <= screen.rows() && col >= 1 && col <= screen.cols()) screen.put_brighter(row,col,pat[py][px],st);
+                            if(row >= 1 && row <= screen.rows() && col >= 1 && col <= screen.cols()) screen.put_brighter(row,col,pat[static_cast<size_t>(py)][static_cast<size_t>(px)],st);
                         }
                     }
                 }
@@ -1070,7 +1088,7 @@ void draw_wait_explosion(Screen& screen,int center,const Lyrics& lyrics,int line
         int dx = static_cast<int>(std::lround(dx0 * config.waiting_explode_columns * move));
         int dy = static_cast<int>(std::lround(dy0 * (config.waiting_bounce_rows + 1) * 0.65 * move));
         std::string glyph = p < 0.30 ? "●" : (p < 0.67 ? "•" : "·");
-        draw_point(screen,center + dy,center_col + dx,glyph,alpha * (0.72 + 0.28 * ((i % 3) / 2.0)),config,ColorRole::Transition);
+        draw_point(screen,center + dy,center_col + dx,glyph,alpha * (0.72 + 0.28 * (static_cast<double>(i % 3) / 2.0)),config,ColorRole::Transition);
     }
 }
 void draw_line_transition(Screen& screen,int center_row,const LyricLine& line,double t,const Config& config) {
@@ -1133,6 +1151,7 @@ ContextPlan make_context_plan(int screen_rows,int focus_height,int upper_extra_r
     lower_extra_rows = std::max(0,lower_extra_rows);
     int centered_top = std::max(1,(screen_rows - focus_height) / 2 + 1);
     centered_top = std::clamp(centered_top,edge + 1,std::max(edge + 1,screen_rows - edge - focus_height + 1));
+    if(!config.lock_focus_center) centered_top = std::clamp(edge + 1 + std::min(available_before,config.context_auto ? available_before : config.context_before) * step + (available_before > 0 ? config.context_focus_gap : 0) + upper_extra_rows,edge + 1,std::max(edge + 1,screen_rows - edge - focus_height + 1 - lower_extra_rows));
     plan.focus_top = centered_top;
     const int top_near = plan.focus_top - upper_extra_rows - config.context_focus_gap - 1;
     const int top_far = edge + 1;
@@ -1368,7 +1387,7 @@ Screen compose_frame(const Lyrics* lyrics,double t,const std::string& status,con
     if(use_big_font) draw_big_focus(screen,focus_top,focus,t,focus_config);
     else if(!plain_lines.empty()) {
         int first = 0;
-        if(static_cast<int>(plain_lines.size()) > plain_height && focus.end > focus.start) first = static_cast<int>(std::floor(std::clamp((t - focus.start) / (focus.end - focus.start),0.0,1.0) * (plain_lines.size() - plain_height)));
+        if(static_cast<int>(plain_lines.size()) > plain_height && focus.end > focus.start) first = static_cast<int>(std::floor(std::clamp((t - focus.start) / (focus.end - focus.start),0.0,1.0) * static_cast<double>(plain_lines.size() - static_cast<size_t>(plain_height))));
         for(int i = 0;i < plain_height;++i) draw_progressive_normal_row(screen,focus_top + i,plain_lines[static_cast<size_t>(first + i)],t,config.focus_dim_alpha,1.0,ColorRole::Focus,plain_config);
     }
     int upper_reserved = 0,lower_reserved = 0;
@@ -1525,11 +1544,14 @@ void render_plain_change(const Lyrics* lyrics,double t,int& last_index,const std
 }
 int run_frontend(int argc,char** argv) {
     std::ios::sync_with_stdio(false);
-    const auto config_path = config_file_path();
+    const std::string option = argc > 1 ? argv[1] : "";
+    if(argc > 2 || (argc > 1 && option != "--help" && option != "-h" && option != "--config" && option != "--init-config" && option != "--probe" && option != "--terminal-size")) { std::cerr << "Unknown arguments. Use --help.\n"; return 2; }
     if(argc > 1 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
         std::cout << "Cider Terminal Lyrics\n\n" "Run Cider first, then launch this program. Settings and apptoken\n" "are read from the per-user config file. If apptoken is blank and\n" "auto_authorize=true, Cider will show an authorization request.\n\n" "  --config       Print the config file path\n" "  --init-config  Create a default config if it does not exist\n" "  --probe        Test the configured Cider API connection\n" "  --terminal-size Print the currently detected terminal viewport\n";
         return 0;
     }
+    const auto config_path = config_file_path();
+    if(!config_path.is_absolute()) throw std::runtime_error("Config directory must be absolute");
     if(argc > 1 && std::string(argv[1]) == "--config") {
         std::cout << config_path.string() << '\n';
         return 0;
@@ -1541,11 +1563,12 @@ int run_frontend(int argc,char** argv) {
     }
     if(argc > 1 && std::string(argv[1]) == "--init-config") {
         (void)load_config(config_path,true);
+        if(!g_config_diagnostics.empty() || !std::filesystem::is_regular_file(config_path)) { std::cerr << "Config initialization failed.\n"; return 1; }
         std::cout << "Config: " << config_path.string() << '\n';
         return 0;
     }
     Config config = load_config(config_path,true);
-    if(!save_config(config,config_path)) std::cerr << "Could not save config; using the loaded settings for this session.\n";
+    if(!g_config_diagnostics.empty()) return 2;
     set_api_endpoint(config);
     std::signal(SIGINT,on_signal);
     std::signal(SIGTERM,on_signal);
@@ -1564,11 +1587,13 @@ int run_frontend(int argc,char** argv) {
     }
     if(argc > 1 && std::string(argv[1]) == "--probe") {
         std::cout << "Cider responded at " << endpoint_label() << "\n" << "HTTP status: " << info->status << "\n";
-        if(info->status == 200) std::cout << "Connection and configured token are accepted.\n";
-        else if(info->status == 401 || info->status == 403) std::cout << "Network connection works; Cider rejected or requires the apptoken.\n";
-        else std::cout << "Network connection works; Cider returned: " << api_error_message(*info) << "\n";
-        std::cout << "Config: " << config_path.string() << "\n";
-        return 0;
+        if(info->status != 200) { std::cout << "Reachability check failed: " << api_error_message(*info) << '\n'; return 1; }
+        auto playback_access = http_request("GET","/api/v2/playback/state",config.apptoken);
+        auto lyric_access = http_request("GET","/api/v2/lyrics/current?words=false",config.apptoken,{},60000);
+        const bool playback_ok = playback_access && playback_access->status == 200;
+        const bool lyrics_ok = lyric_access && (lyric_access->status == 200 || lyric_access->status == 404 || lyric_access->status == 504);
+        std::cout << "Playback access: " << (playback_ok ? "accepted" : "failed") << "\nLyrics access: " << (lyrics_ok ? "accepted" : "failed") << '\n';
+        return playback_ok && lyrics_ok ? 0 : 1;
     }
     auto token = ensure_token(config,config_path);
     if(!token) return 1;
@@ -1576,8 +1601,9 @@ int run_frontend(int argc,char** argv) {
     ConfigStore config_store(config);
     Terminal terminal(config);
     SharedRuntime shared;
-    std::thread playback_thread(playback_worker,std::ref(shared),std::ref(config_store));
-    std::thread lyrics_thread(lyrics_worker,std::ref(shared),std::ref(config_store));
+    struct Workers { SharedRuntime& shared; std::thread playback,lyrics; ~Workers(){g_running = false; shared.cv.notify_all(); if(playback.joinable()) playback.join(); if(lyrics.joinable()) lyrics.join();} } workers{shared,{}, {}};
+    workers.playback = std::thread(playback_worker,std::ref(shared),std::ref(config_store));
+    workers.lyrics = std::thread(lyrics_worker,std::ref(shared),std::ref(config_store));
     DiffPresenter presenter(config);
     VisualState visual_state;
     SongWindowTransition song_window;
@@ -1585,6 +1611,13 @@ int run_frontend(int argc,char** argv) {
     auto next_frame = Clock::now();
     int plain_last_index = -1000;
     auto next_config_check = Clock::now();
+    auto next_resize_check = Clock::now();
+    std::uintmax_t pending_config_size = 0;
+    bool render_dirty = true;
+    double rendered_time = -1.0;
+    std::uint64_t rendered_generation = 0;
+    const Lyrics* rendered_lyrics = nullptr;
+    std::string rendered_status,rendered_state,rendered_error;
     std::error_code config_ec;
     auto last_config_write = std::filesystem::last_write_time(config_path,config_ec);
     auto pending_config_write = last_config_write;
@@ -1595,22 +1628,27 @@ int run_frontend(int argc,char** argv) {
             next_config_check = now + std::chrono::milliseconds(config.config_reload_ms);
             std::error_code ec;
             const auto write_time = std::filesystem::last_write_time(config_path,ec);
-            if(!ec && write_time != pending_config_write) { pending_config_write = write_time; config_changed_at = now; }
-            if(!ec && write_time != last_config_write && now - config_changed_at >= std::chrono::milliseconds(200) && std::filesystem::file_size(config_path,ec) > 0 && !ec) {
+            const auto file_size = ec ? 0 : std::filesystem::file_size(config_path,ec);
+            if(!ec && (write_time != pending_config_write || file_size != pending_config_size)) { pending_config_write = write_time; pending_config_size = file_size; config_changed_at = now; }
+            if(!ec && write_time != last_config_write && now - config_changed_at >= std::chrono::milliseconds(500) && std::filesystem::file_size(config_path,ec) > 0 && !ec) {
+                std::ifstream snapshot(config_path,std::ios::binary); snapshot.seekg(-1,std::ios::end); char last = 0; snapshot.get(last);
+                if(last != '\n') { last_config_write = write_time; std::cerr << "Config reload rejected: incomplete final line. Save with a trailing newline.\n"; continue; }
                 Config reloaded = load_config(config_path,false,&config);
+                if(!g_config_diagnostics.empty()) { last_config_write = write_time; continue; }
+                if(reloaded.terminal_mode != config.terminal_mode) { std::cerr << "terminal_mode takes effect after restart.\n"; reloaded.terminal_mode = config.terminal_mode; }
+                render_dirty = true;
                 const bool endpoint_changed = reloaded.api_host != config.api_host || reloaded.api_port != config.api_port || reloaded.apptoken != config.apptoken;
                 config = reloaded;
                 config_store.update(config);
                 set_api_endpoint(config);
-                if(endpoint_changed) { std::lock_guard<std::mutex> lock(shared.mutex); shared.playback = Playback{}; shared.have_playback = false; shared.lyrics.reset(); shared.lyrics_cache.clear(); shared.recent_track_ids.clear(); shared.track_key.clear(); shared.pending_track_key.clear(); shared.pending_track_samples = 0; shared.pending_restart.reset(); shared.previous_lyrics_id.clear(); shared.previous_lyrics_signature.clear(); shared.candidate_lyrics_signature.clear(); shared.candidate_lyrics_samples = 0; shared.last_raw_position = -1.0; shared.clock_correction = 0.0; shared.status = "Loading lyrics…"; ++shared.track_generation; ++shared.request_epoch; shared.cv.notify_all(); }
+                if(endpoint_changed) { std::lock_guard<std::mutex> lock(shared.mutex); shared.playback = Playback{}; shared.have_playback = false; shared.lyrics.reset(); shared.lyrics_cache.clear(); shared.recent_track_ids.clear(); shared.track_key.clear(); shared.pending_track_key.clear(); shared.pending_track_samples = 0; shared.pending_restart.reset(); shared.previous_lyrics_signature.clear(); shared.candidate_lyrics_signature.clear(); shared.candidate_lyrics_samples = 0; shared.last_raw_position = -1.0; shared.clock_correction = 0.0; shared.status = "Loading lyrics…"; ++shared.track_generation; ++shared.request_epoch; shared.cv.notify_all(); }
                 presenter.configure(config);
                 presenter.invalidate();
                 terminal.apply_config(config);
                 last_config_write = write_time;
             }
         }
-        const TermSize live_size = terminal_size();
-        if(live_size != size) size = live_size;
+        if(now >= next_resize_check) { const TermSize live_size = terminal_size(); if(live_size != size) { size = live_size; render_dirty = true; } next_resize_check = now + std::chrono::milliseconds(config.resize_poll_ms); }
         Playback playback;
         Clock::time_point sample_time = now;
         double clock_correction = 0.0;
@@ -1632,18 +1670,19 @@ int run_frontend(int argc,char** argv) {
         t += static_cast<double>(config.sync_offset_ms) / 1000.0;
         if(playback.duration > 0.0) t = std::clamp(t,0.0,playback.duration);
         else t = std::max(0.0,t);
-        if(terminal.ansi()) { Screen frame = song_window.render(generation,lyrics.get(),t,playback,status,config,size,visual_state,now,position); if(playback.state == "paused") draw_pause_indicator(frame,config); if(playback.connection_lost) draw_centered_row(frame,size.rows,"Reconnecting to Cider…",0.9,ColorRole::Status,config); presenter.present(std::move(frame)); }
-        else { static std::string last_plain_track,last_plain_status; static bool was_paused = false; if(!lyrics && status != last_plain_status) { plain_last_index = -1000; last_plain_status = status; } const std::string track = playback_track_key(playback); if(track != last_plain_track) { plain_last_index = -1000; last_plain_track = track; } if(playback.state == "paused" && !was_paused) std::cout << "⏸ Paused\n" << std::flush; if(playback.state != "paused" && was_paused) std::cout << "▶ Playing\n" << std::flush; was_paused = playback.state == "paused"; render_plain_change(lyrics.get(),t,plain_last_index,status); }
+        const bool unchanged = !render_dirty && t == rendered_time && generation == rendered_generation && lyrics.get() == rendered_lyrics && status == rendered_status && playback.state == rendered_state && playback.error_message == rendered_error && song_window.phase == SongWindowTransition::Phase::Visible;
+        if(unchanged) { std::this_thread::sleep_for(std::chrono::milliseconds(30)); continue; }
+        render_dirty = false; rendered_time = t; rendered_generation = generation; rendered_lyrics = lyrics.get(); rendered_status = status; rendered_state = playback.state; rendered_error = playback.error_message;
+        if(terminal.ansi()) { Screen frame = song_window.render(generation,lyrics.get(),t,playback,status,config,size,visual_state,now,position); if(playback.state == "paused") draw_pause_indicator(frame,config); if(playback.connection_lost) draw_centered_row(frame,size.rows,playback.error_message.empty() ? "Reconnecting to Cider…" : playback.error_message,0.9,ColorRole::Status,config); presenter.present(std::move(frame)); }
+        else { if(playback.connection_lost) std::cout << terminal_text(playback.error_message) << '\n'; static std::string last_plain_track,last_plain_status; static bool was_paused = false; if(!lyrics && status != last_plain_status) { plain_last_index = -1000; last_plain_status = status; } const std::string track = playback_track_key(playback); if(track != last_plain_track) { plain_last_index = -1000; last_plain_track = track; } if(playback.state == "paused" && !was_paused) std::cout << "⏸ Paused\n" << std::flush; if(playback.state != "paused" && was_paused) std::cout << "▶ Playing\n" << std::flush; was_paused = playback.state == "paused"; render_plain_change(lyrics.get(),t,plain_last_index,status); }
         const int active_fps = (song_window.phase != SongWindowTransition::Phase::Visible || playback.state != "paused") ? config.fps : std::min(config.fps,15);
         const auto frame_duration = std::chrono::microseconds(1000000 / std::max(1,active_fps));
         next_frame = std::max(next_frame + frame_duration,Clock::now());
         std::this_thread::sleep_until(next_frame);
     }
     shared.cv.notify_all();
-    if(playback_thread.joinable()) playback_thread.join();
-    if(lyrics_thread.joinable()) lyrics_thread.join();
+
     return 0;
 }
 }
 
-#endif

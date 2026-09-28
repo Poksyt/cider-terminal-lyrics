@@ -1,4 +1,5 @@
-#ifdef CIDER_APPLICATION_BUILD
+#ifndef CIDER_BACKEND_TYPES
+#define CIDER_BACKEND_TYPES
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -25,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -40,109 +42,136 @@
 #  include <sys/ioctl.h>
 #  include <sys/socket.h>
 #  include <sys/stat.h>
+#  include <sys/file.h>
+#  include <poll.h>
 #  include <unistd.h>
 #  include <fcntl.h>
 #endif
 namespace cider {
 using Clock = std::chrono::steady_clock;
+#define CIDER_CONFIG_FIELDS(X) \
+X(std::string,apptoken,{},0,0,"Cider token with playback and lyrics scopes","",false) \
+X(bool,auto_authorize,true,0,0,"","",false) \
+X(std::string,api_host,"localhost",0,0,"Loopback only: localhost, 127.x.x.x or ::1; use a local secure tunnel for remote Cider","",false) \
+X(int,api_port,10767,1,65535,"","",false) \
+X(int,connect_timeout_ms,5000,500,30000,"","",false) \
+X(int,fps,60,30,144,"","",false) \
+X(double,fade_seconds,0.20,0.03,2.0,"","",false) \
+X(double,letter_fade_seconds,0.11,0.02,0.6,"","",false) \
+X(bool,bold_text,true,0,0,"","",false) \
+X(bool,letter_by_letter,true,0,0,"","",false) \
+X(bool,big_font,true,0,0,"","",false) \
+X(double,big_font_scale,1,0.1,3.0,"","",false) \
+X(bool,big_font_auto_fit,true,0,0,"","",false) \
+X(std::string,big_font_style,"5x7",0,0,"","3x5|5x7",false) \
+X(double,big_font_width_scale,0,0.1,3.0,"","",true) \
+X(double,big_font_height_scale,0,0.1,3.0,"","",true) \
+X(int,big_font_letter_spacing,1,0,4,"","",false) \
+X(int,big_font_line_gap,1,0,4,"","",false) \
+X(bool,lock_focus_center,true,0,0,"true centers the focus; false positions it after the available history","",false) \
+X(bool,context_auto,true,0,0,"","",false) \
+X(int,context_before,2,0,100,"","",false) \
+X(int,context_after,2,0,100,"","",false) \
+X(int,context_max_lines,0,0,500,"","",false) \
+X(int,context_edge_margin,1,0,12,"","",false) \
+X(int,context_focus_gap,1,0,8,"","",false) \
+X(double,context_alpha,0.46,0.05,1.0,"","",false) \
+X(std::string,context_layout,"packed",0,0,"","packed|spread",false) \
+X(bool,context_spread,false,0,0,"","",false) \
+X(double,focus_dim_alpha,0.34,0.02,0.95,"","",false) \
+X(double,layer_alpha,0.66,0.05,0.95,"","",false) \
+X(double,concurrent_alpha,0.90,0.10,1.0,"","",false) \
+X(bool,multilayer_lyrics,true,0,0,"","",false) \
+X(std::string,layer_transition_style,"explode",0,0,"","none|explode|grow|dissolve|slide_left|slide_right|slide_up|slide_down|wave|burst|swipe_left|swipe_right|ripple|curtain",false) \
+X(double,layer_transition_seconds,0.42,0.08,1.5,"","",false) \
+X(double,layer_explode_columns,12.0,0.0,40.0,"","",false) \
+X(double,layer_explode_rows,2.0,0.0,8.0,"","",false) \
+X(double,layer_fade_seconds,0.16,0.02,0.8,"","",false) \
+X(bool,multilayer_auto_fit,true,0,0,"","",false) \
+X(int,max_active_layers,3,0,24,"0 means up to screen capacity; used when multilayer_auto_fit=false","",false) \
+X(int,active_layer_gap,1,0,6,"","",false) \
+X(int,active_layer_spacing,0,0,4,"","",false) \
+X(int,horizontal_padding,4,0,24,"","",false) \
+X(bool,alternate_screen,true,0,0,"","",false) \
+X(bool,use_terminal_background,true,0,0,"","",false) \
+X(int,background_r,0,0,255,"","",false) \
+X(int,background_g,0,0,255,"","",false) \
+X(int,background_b,0,0,255,"","",false) \
+X(bool,synchronized_output,true,0,0,"","",false) \
+X(int,color_steps,24,8,64,"","",false) \
+X(int,resize_poll_ms,250,100,2000,"Viewport polling interval in milliseconds","",false) \
+X(int,config_reload_ms,250,50,5000,"","",false) \
+X(int,text_scale,1,1,3,"","",false) \
+X(bool,show_previous,true,0,0,"","",false) \
+X(bool,show_next,true,0,0,"","",false) \
+X(int,line_spacing,1,1,6,"","",false) \
+X(bool,waiting_animation,true,0,0,"","",false) \
+X(double,waiting_min_gap,0.65,0.2,8.0,"","",false) \
+X(double,waiting_dot_period,0.85,0.25,3.0,"","",false) \
+X(int,waiting_bounce_rows,2,0,4,"","",false) \
+X(double,waiting_explode_seconds,0.36,0.08,1.5,"","",false) \
+X(int,waiting_explode_columns,11,2,40,"","",false) \
+X(std::string,song_transition_style,"match",0,0,"","match|none|fade|explode|grow|swipe_left|swipe_right|slide_left|slide_right|slide_up|slide_down|dissolve|ripple|curtain",false) \
+X(double,song_transition_seconds,0.70,0.14,2.5,"","",false) \
+X(std::string,line_transition_style,"burst",0,0,"","none|burst|wave|grow|swipe_left|swipe_right|slide_left|slide_right|slide_up|slide_down|dissolve|ripple|curtain",false) \
+X(double,line_transition_seconds,0.34,0.08,1.5,"","",false) \
+X(int,line_transition_columns,18,2,80,"","",false) \
+X(int,line_transition_rows,3,0,10,"","",false) \
+X(int,line_transition_particles,14,4,64,"","",false) \
+X(std::string,line_transition_easing,"ease_in_out_cubic",0,0,"","linear|smoothstep|smootherstep|ease_out_cubic|ease_in_out_cubic|ease_out_quint",false) \
+X(double,transition_soft_edge_cells,2.5,0.0,12.0,"","",false) \
+X(bool,transition_motion_blur,true,0,0,"","",false) \
+X(double,transition_motion_blur_strength,0.42,0.0,1.0,"","",false) \
+X(bool,vertical_slide_morph,true,0,0,"","",false) \
+X(double,vertical_slide_start_scale,0.38,0.15,0.95,"","",false) \
+X(double,vertical_slide_source_alpha,0.82,0.05,1.0,"","",false) \
+X(int,vertical_slide_source_gap,1,0,8,"","",false) \
+X(int,sync_poll_ms,50,30,1000,"","",false) \
+X(int,sync_deadzone_ms,2,0,80,"","",false) \
+X(int,sync_seek_threshold_ms,220,100,2000,"","",false) \
+X(int,sync_max_rtt_ms,120,10,1000,"","",false) \
+X(double,sync_correction,1.0,0.10,1.0,"","",false) \
+X(std::string,sync_sample_point,"response",0,0,"","response|midpoint",false) \
+X(bool,sync_resync_on_state_change,true,0,0,"","",false) \
+X(int,playback_poll_ms,700,200,5000,"","",false) \
+X(int,lyrics_poll_ms,1200,700,10000,"","",false) \
+X(int,sync_offset_ms,0,-3000,3000,"Positive values show lyrics earlier, in milliseconds","",false) \
+X(int,track_change_poll_ms,70,30,500,"","",false) \
+X(double,track_change_sync_seconds,1.6,0.2,5.0,"","",false) \
+X(int,lyrics_change_retry_ms,100,50,1000,"","",false) \
+X(bool,estimate_unsynced,true,0,0,"","",false) \
+X(int,focus_r,255,0,255,"","",false) \
+X(int,focus_g,255,0,255,"","",false) \
+X(int,focus_b,255,0,255,"","",false) \
+X(int,context_r,145,0,255,"","",false) \
+X(int,context_g,145,0,255,"","",false) \
+X(int,context_b,145,0,255,"","",false) \
+X(int,concurrent_r,215,0,255,"","",false) \
+X(int,concurrent_g,225,0,255,"","",false) \
+X(int,concurrent_b,255,0,255,"","",false) \
+X(int,background_vocal_r,150,0,255,"","",false) \
+X(int,background_vocal_g,170,0,255,"","",false) \
+X(int,background_vocal_b,205,0,255,"","",false) \
+X(int,waiting_r,200,0,255,"","",false) \
+X(int,waiting_g,215,0,255,"","",false) \
+X(int,waiting_b,255,0,255,"","",false) \
+X(int,transition_r,255,0,255,"","",false) \
+X(int,transition_g,185,0,255,"","",false) \
+X(int,transition_b,110,0,255,"","",false) \
+X(int,status_r,185,0,255,"","",false) \
+X(int,status_g,185,0,255,"","",false) \
+X(int,status_b,185,0,255,"","",false) \
+X(int,primary_r,255,0,255,"","",false) \
+X(int,primary_g,255,0,255,"","",false) \
+X(int,primary_b,255,0,255,"","",false) \
+X(int,secondary_r,150,0,255,"","",false) \
+X(int,secondary_g,150,0,255,"","",false) \
+X(int,secondary_b,150,0,255,"","",false) \
+X(std::string,terminal_mode,"auto",0,0,"auto detects common terminals; basic uses ANSI 16-color without synchronized output; plain disables ANSI","auto|basic|truecolor|plain",false)
 struct Config {
-    std::string apptoken;
-    bool auto_authorize = true;
-    std::string api_host = "localhost";
-    int api_port = 10767;
-    int connect_timeout_ms = 5000;
-    int fps = 60;
-    double fade_seconds = 0.20;
-    double letter_fade_seconds = 0.11;
-    bool bold_text = true;
-    bool letter_by_letter = true;
-    bool big_font = true;
-    double big_font_scale = 1;
-    bool big_font_auto_fit = true;
-    std::string big_font_style = "5x7";
-    double big_font_width_scale = 0;
-    double big_font_height_scale = 0;
-    int big_font_letter_spacing = 1;
-    int big_font_line_gap = 1;
-    bool lock_focus_center = true;
-    bool context_auto = true;
-    int context_before = 2;
-    int context_after = 2;
-    int context_max_lines = 0;
-    int context_edge_margin = 1;
-    int context_focus_gap = 1;
-    double context_alpha = 0.46;
-    std::string context_layout = "packed";
-    bool context_spread = false;
-    double focus_dim_alpha = 0.34;
-    double layer_alpha = 0.66;
-    double concurrent_alpha = 0.90;
-    bool multilayer_lyrics = true;
-    std::string layer_transition_style = "explode";
-    double layer_transition_seconds = 0.42;
-    double layer_explode_columns = 12.0;
-    double layer_explode_rows = 2.0;
-    double layer_fade_seconds = 0.16;
-    bool multilayer_auto_fit = true;
-    int max_active_layers = 3;
-    int active_layer_gap = 1;
-    int active_layer_spacing = 0;
-    int horizontal_padding = 4;
-    bool alternate_screen = true;
-    bool use_terminal_background = true;
-    int background_r = 0,background_g = 0,background_b = 0;
-    bool synchronized_output = true;
-    int color_steps = 24;
-    int resize_poll_ms = 250;
-    int config_reload_ms = 250;
-    int text_scale = 1;
-    bool show_previous = true;
-    bool show_next = true;
-    int line_spacing = 1;
-    bool waiting_animation = true;
-    double waiting_min_gap = 0.65;
-    double waiting_dot_period = 0.85;
-    int waiting_bounce_rows = 2;
-    double waiting_explode_seconds = 0.36;
-    int waiting_explode_columns = 11;
-    std::string song_transition_style = "match";
-    double song_transition_seconds = 0.70;
-    std::string line_transition_style = "burst";
-    double line_transition_seconds = 0.34;
-    int line_transition_columns = 18;
-    int line_transition_rows = 3;
-    int line_transition_particles = 14;
-    std::string line_transition_easing = "ease_in_out_cubic";
-    double transition_soft_edge_cells = 2.5;
-    bool transition_motion_blur = true;
-    double transition_motion_blur_strength = 0.42;
-    bool vertical_slide_morph = true;
-    double vertical_slide_start_scale = 0.38;
-    double vertical_slide_source_alpha = 0.82;
-    int vertical_slide_source_gap = 1;
-    int sync_poll_ms = 50;
-    int sync_deadzone_ms = 2;
-    int sync_seek_threshold_ms = 220;
-    int sync_max_rtt_ms = 120;
-    double sync_correction = 1.0;
-    std::string sync_sample_point = "response";
-    bool sync_resync_on_state_change = true;
-    int playback_poll_ms = 700;
-    int lyrics_poll_ms = 1200;
-    int sync_offset_ms = 0;
-    int track_change_poll_ms = 70;
-    double track_change_sync_seconds = 1.6;
-    int lyrics_change_retry_ms = 100;
-    bool estimate_unsynced = true;
-    int focus_r = 255,focus_g = 255,focus_b = 255;
-    int context_r = 145,context_g = 145,context_b = 145;
-    int concurrent_r = 215,concurrent_g = 225,concurrent_b = 255;
-    int background_vocal_r = 150,background_vocal_g = 170,background_vocal_b = 205;
-    int waiting_r = 200,waiting_g = 215,waiting_b = 255;
-    int transition_r = 255,transition_g = 185,transition_b = 110;
-    int status_r = 185,status_g = 185,status_b = 185;
-    int primary_r = 255,primary_g = 255,primary_b = 255;
-    int secondary_r = 150,secondary_g = 150,secondary_b = 150;
+#define CIDER_CONFIG_MEMBER(type,name,value,low,high,description,choices,zero) type name = value;
+    CIDER_CONFIG_FIELDS(CIDER_CONFIG_MEMBER)
+#undef CIDER_CONFIG_MEMBER
 };
 struct ConfigStore {
     mutable std::mutex mutex;
@@ -198,7 +227,6 @@ struct LyricLine {
     bool empty = false;
     bool is_duet = false;
     bool is_background = false;
-    std::string song_part;
     std::vector<WordTiming> words;
     std::vector<TimedGlyph> glyphs;
     mutable bool glyphs_are_uniform = true;
@@ -220,13 +248,14 @@ struct Playback {
     std::string artist;
     std::string album;
     double observation_rtt = -1.0;
-    double metadata_current = -1.0;
     Clock::time_point observed_at{};
     Clock::time_point motion_until{};
     bool transition_pending = false;
     bool end_pending = false;
     bool time_coherent = true;
     bool connection_lost = false;
+    bool access_denied = false;
+    std::string error_message;
     double current = 0.0;
     double duration = 0.0;
     double rate = 1.0;
@@ -242,7 +271,6 @@ struct SharedRuntime {
     std::shared_ptr<const Lyrics> lyrics;
     std::vector<std::pair<std::string,std::shared_ptr<const Lyrics>>> lyrics_cache;
     std::vector<std::string> recent_track_ids;
-    std::string previous_lyrics_id;
     std::string previous_lyrics_signature;
     std::string status = "Waiting for a song…";
     std::string track_key;
@@ -262,7 +290,7 @@ std::string trim(std::string s);
 std::string lower_ascii(std::string s);
 std::filesystem::path config_file_path();
 void clamp_config(Config& c);
-bool save_config(const Config& c,const std::filesystem::path& path);
+bool save_config(const Config& c,const std::filesystem::path& path,bool token_only = false,const std::string& expected_token = {});
 Config load_config(const std::filesystem::path& path,bool create_if_missing = true,const Config* fallback = nullptr);
 void set_api_endpoint(const Config& c);
 std::optional<HttpResponse> http_request(const std::string& method,const std::string& path,const std::string& token = {},const std::string& body = {},int timeout_ms = -1,const std::function<bool()>& cancelled = {});
@@ -278,14 +306,17 @@ double playback_position(const Playback& playback,Clock::time_point sample,Clock
 bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sample,double round_trip,const Config& config);
 void playback_worker(SharedRuntime& shared,ConfigStore& configs);
 void lyrics_worker(SharedRuntime& shared,ConfigStore& configs);
+struct ApiEndpoint { std::string host = "localhost"; int port = 10767; int timeout_ms = 5000; };
+extern thread_local std::optional<ApiEndpoint> g_request_endpoint;
+struct ConfigDiagnostic { size_t line; std::string key,value,reason; };
+extern thread_local std::vector<ConfigDiagnostic> g_config_diagnostics;
+std::string terminal_text(std::string s);
+void append_utf8(std::string& out,std::uint32_t cp);
 }
+#endif
 
+#ifndef CIDER_DECLARATIONS_ONLY
 namespace cider {
-struct ApiEndpoint {
-    std::string host = "localhost";
-    int port = 10767;
-    int timeout_ms = 5000;
-};
 ApiEndpoint g_api;
 std::mutex g_api_mutex;
 thread_local std::string g_http_error;
@@ -294,6 +325,7 @@ ApiEndpoint api_endpoint_snapshot() {
     return g_api;
 }
 thread_local std::optional<ApiEndpoint> g_request_endpoint;
+static_assert(std::atomic<bool>::is_always_lock_free,"Signal handling requires lock-free atomic<bool>");
 std::atomic<bool> g_running{true};
 void on_signal(int) { g_running = false; }
 std::string trim(std::string s) {
@@ -302,7 +334,22 @@ std::string trim(std::string s) {
     s.erase(std::find_if(s.rbegin(),s.rend(),not_space).base(),s.end());
     return s;
 }
-std::string terminal_text(std::string s) { for(char& c : s) if(static_cast<unsigned char>(c) < 32 || c == 127) c = ' '; return s; }
+std::string terminal_text(std::string s) {
+    std::string out; out.reserve(s.size());
+    for(size_t i = 0;i < s.size();) {
+        const unsigned char first = static_cast<unsigned char>(s[i]);
+        size_t count = first < 0x80 ? 1 : first >= 0xC2 && first <= 0xDF ? 2 : first >= 0xE0 && first <= 0xEF ? 3 : first >= 0xF0 && first <= 0xF4 ? 4 : 0;
+        uint32_t cp = count == 1 ? first : count == 2 ? first & 31u : count == 3 ? first & 15u : first & 7u;
+        bool valid = count != 0 && i + count <= s.size();
+        for(size_t j = 1;valid && j < count;++j) { const unsigned char next = static_cast<unsigned char>(s[i + j]); valid = (next & 0xC0u) == 0x80u; cp = (cp << 6) | (next & 63u); }
+        valid = valid && !(count == 2 && cp < 0x80) && !(count == 3 && cp < 0x800) && !(count == 4 && cp < 0x10000) && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF);
+        if(!valid) { out += "�"; ++i; continue; }
+        if(cp < 32 || (cp >= 0x7F && cp <= 0x9F) || cp == 0x061C || cp == 0x200E || cp == 0x200F || (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069)) out += ' ';
+        else out.append(s,i,count);
+        i += count;
+    }
+    return out;
+}
 std::string lower_ascii(std::string s) {
     for(char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
@@ -311,153 +358,117 @@ bool parse_bool_text(const std::string& value,bool fallback) {
     std::string v = lower_ascii(trim(value));
     if(v == "true" || v == "yes" || v == "on" || v == "1") return true;
     if(v == "false" || v == "no" || v == "off" || v == "0") return false;
-    return fallback;
+    (void)fallback;
+    throw std::invalid_argument("Expected true or false");
 }
 std::filesystem::path config_file_path() {
 #ifdef _WIN32
     auto environment_path = [](const wchar_t* name) { const DWORD needed = GetEnvironmentVariableW(name,nullptr,0); if(needed == 0) return std::filesystem::path{}; std::vector<wchar_t> buffer(needed); const DWORD copied = GetEnvironmentVariableW(name,buffer.data(),needed); if(copied == 0 || copied >= needed) return std::filesystem::path{}; return std::filesystem::path(buffer.data()); };
     if(const auto appdata = environment_path(L"APPDATA"); !appdata.empty()) return appdata / "CiderTerminalLyrics" / "config.ini";
     if(const auto profile = environment_path(L"USERPROFILE"); !profile.empty()) return profile / "AppData" / "Roaming" / "CiderTerminalLyrics" / "config.ini";
-    return std::filesystem::path("config.ini");
+    throw std::runtime_error("Cannot determine a per-user config directory; set an absolute HOME/XDG_CONFIG_HOME or APPDATA/USERPROFILE");
 #elif defined(__APPLE__)
     if(const char* home = std::getenv("HOME"); home && *home) return std::filesystem::path(home) / "Library" / "Application Support" / "CiderTerminalLyrics" / "config.ini";
-    return std::filesystem::path("config.ini");
+    throw std::runtime_error("Cannot determine a per-user config directory; set an absolute HOME/XDG_CONFIG_HOME or APPDATA/USERPROFILE");
 #else
     if(const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) return std::filesystem::path(xdg) / "cider-terminal-lyrics" / "config.ini";
     if(const char* home = std::getenv("HOME"); home && *home) return std::filesystem::path(home) / ".config" / "cider-terminal-lyrics" / "config.ini";
-    return std::filesystem::path("config.ini");
+    throw std::runtime_error("Cannot determine a per-user config directory; set an absolute HOME/XDG_CONFIG_HOME or APPDATA/USERPROFILE");
 #endif
+}
+using ConfigMember = std::variant<int Config::*,double Config::*,bool Config::*,std::string Config::*>;
+struct ConfigField { const char* key; ConfigMember member; double minimum,maximum; const char* description; const char* choices; bool allow_zero; };
+const std::vector<ConfigField>& config_schema() {
+    static const std::vector<ConfigField> fields{
+#define CIDER_CONFIG_SCHEMA(type,name,value,low,high,description,choices,zero) {#name,&Config::name,low,high,description,choices,zero},
+        CIDER_CONFIG_FIELDS(CIDER_CONFIG_SCHEMA)
+#undef CIDER_CONFIG_SCHEMA
+    };
+    return fields;
 }
 void clamp_config(Config& c) {
-    c.layer_transition_style = lower_ascii(trim(c.layer_transition_style));
-    static const std::set<std::string> layer_styles{"none","explode","grow","dissolve","slide_left","slide_right","slide_up","slide_down","wave","burst","swipe_left","swipe_right","ripple","curtain"};
-    if(!layer_styles.count(c.layer_transition_style)) c.layer_transition_style = "explode";
-    c.layer_transition_seconds = std::clamp(c.layer_transition_seconds,0.08,1.5);
-    c.layer_explode_columns = std::clamp(c.layer_explode_columns,0.0,40.0);
-    c.layer_explode_rows = std::clamp(c.layer_explode_rows,0.0,8.0);
-    c.layer_fade_seconds = std::clamp(c.layer_fade_seconds,0.02,0.8);
-    if(trim(c.api_host).empty()) c.api_host = "localhost";
-    c.api_port = std::clamp(c.api_port,1,65535);
-    c.connect_timeout_ms = std::clamp(c.connect_timeout_ms,500,30000);
-    c.fps = std::clamp(c.fps,30,144);
-    c.fade_seconds = std::clamp(c.fade_seconds,0.03,2.0);
-    c.letter_fade_seconds = std::clamp(c.letter_fade_seconds,0.02,0.6);
-    c.big_font_scale = std::clamp(c.big_font_scale,0.1,3.0);
-    c.big_font_style = lower_ascii(trim(c.big_font_style));
-    if(c.big_font_style != "3x5" && c.big_font_style != "5x7") c.big_font_style = "5x7";
-    c.big_font_width_scale = c.big_font_width_scale == 0.0 ? 0.0 : std::clamp(c.big_font_width_scale,0.1,3.0);
-    c.big_font_height_scale = c.big_font_height_scale == 0.0 ? 0.0 : std::clamp(c.big_font_height_scale,0.1,3.0);
-    c.big_font_letter_spacing = std::clamp(c.big_font_letter_spacing,0,4);
-    c.big_font_line_gap = std::clamp(c.big_font_line_gap,0,4);
-    c.context_before = std::clamp(c.context_before,0,100);
-    c.context_after = std::clamp(c.context_after,0,100);
-    c.context_max_lines = std::clamp(c.context_max_lines,0,500);
-    c.context_edge_margin = std::clamp(c.context_edge_margin,0,12);
-    c.context_focus_gap = std::clamp(c.context_focus_gap,0,8);
-    c.context_alpha = std::clamp(c.context_alpha,0.05,1.0);
-    c.context_layout = lower_ascii(trim(c.context_layout));
-    if(c.context_layout != "spread") c.context_layout = "packed";
-    c.focus_dim_alpha = std::clamp(c.focus_dim_alpha,0.02,0.95);
-    c.layer_alpha = std::clamp(c.layer_alpha,0.05,0.95);
-    c.concurrent_alpha = std::clamp(c.concurrent_alpha,0.10,1.0);
-    c.max_active_layers = std::clamp(c.max_active_layers,0,24);
-    c.active_layer_gap = std::clamp(c.active_layer_gap,0,6);
-    c.active_layer_spacing = std::clamp(c.active_layer_spacing,0,4);
-    c.text_scale = std::clamp(c.text_scale,1,3);
-    c.waiting_min_gap = std::clamp(c.waiting_min_gap,0.2,8.0);
-    c.waiting_dot_period = std::clamp(c.waiting_dot_period,0.25,3.0);
-    c.waiting_bounce_rows = std::clamp(c.waiting_bounce_rows,0,4);
-    c.waiting_explode_seconds = std::clamp(c.waiting_explode_seconds,0.08,1.5);
-    c.waiting_explode_columns = std::clamp(c.waiting_explode_columns,2,40);
-    c.line_transition_style = lower_ascii(trim(c.line_transition_style));
-    static const std::set<std::string> transition_styles{
-        "none","burst","wave","grow","swipe_left","swipe_right","slide_left","slide_right","slide_up","slide_down","dissolve","ripple","curtain" };
-    if(!transition_styles.count(c.line_transition_style)) c.line_transition_style = "burst";
-    c.line_transition_seconds = std::clamp(c.line_transition_seconds,0.08,1.5);
-    c.line_transition_columns = std::clamp(c.line_transition_columns,2,80);
-    c.line_transition_rows = std::clamp(c.line_transition_rows,0,10);
-    c.song_transition_style = lower_ascii(trim(c.song_transition_style));
-    static const std::set<std::string> song_styles{"match","none","fade","explode","grow","swipe_left","swipe_right","slide_left","slide_right","slide_up","slide_down","dissolve","ripple","curtain"};
-    if(!song_styles.count(c.song_transition_style)) c.song_transition_style = "match";
-    c.song_transition_seconds = std::clamp(c.song_transition_seconds,0.14,2.5);
-    c.line_transition_particles = std::clamp(c.line_transition_particles,4,64);
-    c.line_transition_easing = lower_ascii(trim(c.line_transition_easing));
-    static const std::set<std::string> transition_easings{
-        "linear","smoothstep","smootherstep","ease_out_cubic","ease_in_out_cubic","ease_out_quint" };
-    if(!transition_easings.count(c.line_transition_easing)) c.line_transition_easing = "ease_in_out_cubic";
-    c.transition_soft_edge_cells = std::clamp(c.transition_soft_edge_cells,0.0,12.0);
-    c.transition_motion_blur_strength = std::clamp(c.transition_motion_blur_strength,0.0,1.0);
-    c.vertical_slide_start_scale = std::clamp(c.vertical_slide_start_scale,0.15,0.95);
-    c.vertical_slide_source_alpha = std::clamp(c.vertical_slide_source_alpha,0.05,1.0);
-    c.vertical_slide_source_gap = std::clamp(c.vertical_slide_source_gap,0,8);
-    c.color_steps = std::clamp(c.color_steps,8,64);
-    c.resize_poll_ms = std::clamp(c.resize_poll_ms,100,2000);
-    c.config_reload_ms = std::clamp(c.config_reload_ms,50,5000);
-    c.sync_poll_ms = std::clamp(c.sync_poll_ms,30,1000);
-    c.sync_deadzone_ms = std::clamp(c.sync_deadzone_ms,0,80);
-    c.sync_seek_threshold_ms = std::clamp(c.sync_seek_threshold_ms,100,2000);
-    c.sync_max_rtt_ms = std::clamp(c.sync_max_rtt_ms,10,1000);
-    c.sync_correction = std::clamp(c.sync_correction,0.10,1.0);
-    c.sync_sample_point = lower_ascii(trim(c.sync_sample_point));
-    if(c.sync_sample_point != "midpoint") c.sync_sample_point = "response";
-    c.playback_poll_ms = std::clamp(c.playback_poll_ms,200,5000);
-    c.lyrics_poll_ms = std::clamp(c.lyrics_poll_ms,700,10000);
-    c.sync_offset_ms = std::clamp(c.sync_offset_ms,-3000,3000);
-    c.track_change_poll_ms = std::clamp(c.track_change_poll_ms,30,500);
-    c.track_change_sync_seconds = std::clamp(c.track_change_sync_seconds,0.2,5.0);
-    c.lyrics_change_retry_ms = std::clamp(c.lyrics_change_retry_ms,50,1000);
-    c.line_spacing = std::clamp(c.line_spacing,1,6);
-    c.horizontal_padding = std::clamp(c.horizontal_padding,0,24);
-    c.focus_r = std::clamp(c.focus_r,0,255);
-    c.focus_g = std::clamp(c.focus_g,0,255);
-    c.focus_b = std::clamp(c.focus_b,0,255);
-    c.context_r = std::clamp(c.context_r,0,255);
-    c.context_g = std::clamp(c.context_g,0,255);
-    c.context_b = std::clamp(c.context_b,0,255);
-    c.concurrent_r = std::clamp(c.concurrent_r,0,255);
-    c.concurrent_g = std::clamp(c.concurrent_g,0,255);
-    c.concurrent_b = std::clamp(c.concurrent_b,0,255);
-    c.background_vocal_r = std::clamp(c.background_vocal_r,0,255);
-    c.background_vocal_g = std::clamp(c.background_vocal_g,0,255);
-    c.background_vocal_b = std::clamp(c.background_vocal_b,0,255);
-    c.waiting_r = std::clamp(c.waiting_r,0,255);
-    c.waiting_g = std::clamp(c.waiting_g,0,255);
-    c.waiting_b = std::clamp(c.waiting_b,0,255);
-    c.transition_r = std::clamp(c.transition_r,0,255);
-    c.transition_g = std::clamp(c.transition_g,0,255);
-    c.transition_b = std::clamp(c.transition_b,0,255);
-    c.status_r = std::clamp(c.status_r,0,255);
-    c.status_g = std::clamp(c.status_g,0,255);
-    c.status_b = std::clamp(c.status_b,0,255);
-    c.primary_r = std::clamp(c.primary_r,0,255);
-    c.primary_g = std::clamp(c.primary_g,0,255);
-    c.primary_b = std::clamp(c.primary_b,0,255);
-    c.secondary_r = std::clamp(c.secondary_r,0,255);
-    c.secondary_g = std::clamp(c.secondary_g,0,255);
-    c.secondary_b = std::clamp(c.secondary_b,0,255);
-    c.background_r = std::clamp(c.background_r,0,255);
-    c.background_g = std::clamp(c.background_g,0,255);
-    c.background_b = std::clamp(c.background_b,0,255);
+    for(const auto& field : config_schema()) std::visit([&](auto member) {
+        using T = std::decay_t<decltype(c.*member)>;
+        if constexpr(std::is_same_v<T,int> || std::is_same_v<T,double>) { if(!(field.allow_zero && c.*member == 0)) c.*member = static_cast<T>(std::clamp(static_cast<double>(c.*member),field.minimum,field.maximum)); }
+    },field.member);
 }
-bool save_config(const Config& c,const std::filesystem::path& path) {
+std::string serialize_config(const Config& c) {
+    std::ostringstream out;
+    out << "# Cider Terminal Lyrics configuration\n# Edit atomically to avoid applying partial saves.\n# All RGB channels accept 0-255.\n";
+    for(const auto& field : config_schema()) {
+        if(*field.description) out << "# " << field.description << '\n';
+        if(*field.choices) out << "# " << field.choices << '\n';
+        if((std::holds_alternative<int Config::*>(field.member) || std::holds_alternative<double Config::*>(field.member)) && field.maximum != 255) out << "# Range: " << field.minimum << ".." << field.maximum << (field.allow_zero ? "; 0 inherits the main scale" : "") << '\n';
+        out << field.key << '=';
+        std::visit([&](auto member) { using T = std::decay_t<decltype(c.*member)>; if constexpr(std::is_same_v<T,bool>) out << (c.*member ? "true" : "false"); else out << c.*member; },field.member);
+        out << '\n';
+    }
+    return out.str();
+}
+bool save_config(const Config& c,const std::filesystem::path& path,bool token_only,const std::string& expected_token) {
+    if(!path.is_absolute()) return false;
     std::error_code ec;
-    if(path.has_parent_path()) std::filesystem::create_directories(path.parent_path(),ec);
-    auto temporary = path; temporary += ".tmp";
-    std::ofstream f(temporary,std::ios::binary | std::ios::trunc);
-    if(!f) return false;
-#ifndef _WIN32
-    chmod(temporary.c_str(),S_IRUSR | S_IWUSR);
-#endif
-    f << "# Cider Terminal Lyrics v3.6.0 configuration\n" "# This file is live-reloaded while the app is running.\n" "# Edit + save it; most changes appear within config_reload_ms.\n" "# Every setting below documents its accepted values/range.\n\n" "# (string; Cider token with playback + lyrics scopes, blank = authorize automatically)\n" "apptoken=" << c.apptoken << "\n" "# (true,false)\n" "auto_authorize=" << (c.auto_authorize ? "true" : "false") << "\n\n" "# Cider API connection\n" "# (hostname or IP)\n" "api_host=" << c.api_host << "\n" "# (1-65535)\n" "api_port=" << c.api_port << "\n" "# (500-30000)\n" "connect_timeout_ms=" << c.connect_timeout_ms << "\n\n" "# Live config reload\n" "# (50-5000)\n" "config_reload_ms=" << c.config_reload_ms << "\n\n" "# Renderer\n" "# (30-144)\n" "fps=" << c.fps << "\n" "# (0.03-2.0)\n" "fade_seconds=" << c.fade_seconds << "\n" "# (0.02-0.6)\n" "letter_fade_seconds=" << c.letter_fade_seconds << "\n" "# (true,false)\n" "bold_text=" << (c.bold_text ? "true" : "false") << "\n" "# (true,false)\n" "letter_by_letter=" << (c.letter_by_letter ? "true" : "false") << "\n" "# (true,false)\n" "synchronized_output=" << (c.synchronized_output ? "true" : "false") << "\n" "# (8-64)\n" "color_steps=" << c.color_steps << "\n" "# (100-2000; legacy, viewport is sampled every frame)\n" "resize_poll_ms=" << c.resize_poll_ms << "\n\n" "# Main active lyric\n" "# (true,false)\n" "big_font=" << (c.big_font ? "true" : "false") << "\n" "# (0.1-3.0)\n" "big_font_scale=" << c.big_font_scale << "\n" "# (true,false; shrink to fit terminal before using normal text)\n" "big_font_auto_fit=" << (c.big_font_auto_fit ? "true" : "false") << "\n" "# (3x5,5x7)\n" "big_font_style=" << c.big_font_style << "\n" "# (0 or 0.1-3.0; 0 inherits big_font_scale)\n" "big_font_width_scale=" << c.big_font_width_scale << "\n" "big_font_height_scale=" << c.big_font_height_scale << "\n" "# (0-4; unscaled cells)\n" "big_font_letter_spacing=" << c.big_font_letter_spacing << "\n" "# (0-4; terminal rows)\n" "big_font_line_gap=" << c.big_font_line_gap << "\n" "# (true,false)\n" "lock_focus_center=" << (c.lock_focus_center ? "true" : "false") << "\n" "# (0.02-0.95)\n" "focus_dim_alpha=" << c.focus_dim_alpha << "\n" "# (0-24)\n" "horizontal_padding=" << c.horizontal_padding << "\n\n" "# Gray/history/future context\n" "# (true,false)\n" "context_auto=" << (c.context_auto ? "true" : "false") << "\n" "# (0-100; used when context_auto=false)\n" "context_before=" << c.context_before << "\n" "# (0-100; used when context_auto=false)\n" "context_after=" << c.context_after << "\n" "# (0-500; 0 = terminal-height limit only)\n" "context_max_lines=" << c.context_max_lines << "\n" "# (0-12)\n" "context_edge_margin=" << c.context_edge_margin << "\n" "# (0-8)\n" "context_focus_gap=" << c.context_focus_gap << "\n" "# (0.05-1.0)\n" "context_alpha=" << c.context_alpha << "\n" "# (packed,spread)\n" "context_layout=" << c.context_layout << "\n" "# (true,false; legacy compatibility only)\n" "context_spread=" << (c.context_spread ? "true" : "false") << "\n" "# (true,false)\n" "show_previous=" << (c.show_previous ? "true" : "false") << "\n" "# (true,false)\n" "show_next=" << (c.show_next ? "true" : "false") << "\n" "# (1-6)\n" "line_spacing=" << c.line_spacing << "\n\n" "# Concurrent/background/duet vocals\n" "# (true,false)\n" "multilayer_lyrics=" << (c.multilayer_lyrics ? "true" : "false") << "\n" "# (true,false)\n" "multilayer_auto_fit=" << (c.multilayer_auto_fit ? "true" : "false") << "\n" "# (0-24; only used when multilayer_auto_fit=false)\n" "max_active_layers=" << c.max_active_layers << "\n" "# (0.05-0.95)\n" "layer_alpha=" << c.layer_alpha << "\n" "# (0.10-1.0)\n" "concurrent_alpha=" << c.concurrent_alpha << "\n" "# (0-6)\n" "active_layer_gap=" << c.active_layer_gap << "\n" "# (0-4)\n" "active_layer_spacing=" << c.active_layer_spacing << "\n\n" "# Instrumental / waiting animation\n" "# (true,false)\n" "waiting_animation=" << (c.waiting_animation ? "true" : "false") << "\n" "# (0.2-8.0 seconds)\n" "waiting_min_gap=" << c.waiting_min_gap << "\n" "# (0.25-3.0 seconds)\n" "waiting_dot_period=" << c.waiting_dot_period << "\n" "# (0-4 rows)\n" "waiting_bounce_rows=" << c.waiting_bounce_rows << "\n" "# (0.08-1.5 seconds)\n" "waiting_explode_seconds=" << c.waiting_explode_seconds << "\n" "# (2-40 columns)\n" "waiting_explode_columns=" << c.waiting_explode_columns << "\n\n" "# Whole-window song-change animation\n" "# (match,none,fade,explode,grow,swipe_left,swipe_right,slide_left,slide_right,slide_up,slide_down,dissolve,ripple,curtain)\n" "song_transition_style=" << c.song_transition_style << "\n" "# (0.14-2.5 seconds; half for fade-out and half for fade-in)\n" "song_transition_seconds=" << c.song_transition_seconds << "\n\n" "# Normal line-change animation\n" "# (none,burst,wave,grow,swipe_left,swipe_right,slide_left,slide_right,slide_up,slide_down,dissolve,ripple,curtain)\n" "line_transition_style=" << c.line_transition_style << "\n" "# (0.08-1.5 seconds)\n" "line_transition_seconds=" << c.line_transition_seconds << "\n" "# (2-80 columns)\n" "line_transition_columns=" << c.line_transition_columns << "\n" "# (0-10 rows)\n" "line_transition_rows=" << c.line_transition_rows << "\n" "# (4-64 particles)\n" "line_transition_particles=" << c.line_transition_particles << "\n" "# (linear,smoothstep,smootherstep,ease_out_cubic,ease_in_out_cubic,ease_out_quint)\n" "line_transition_easing=" << c.line_transition_easing << "\n" "# (0.0-12.0 terminal cells; 0 = hard edge)\n" "transition_soft_edge_cells=" << c.transition_soft_edge_cells << "\n" "# (true,false)\n" "transition_motion_blur=" << (c.transition_motion_blur ? "true" : "false") << "\n" "# (0.0-1.0)\n" "transition_motion_blur_strength=" << c.transition_motion_blur_strength << "\n" "# (true,false; only slide_up/slide_down: morph inactive gray text into the large active lyric)\n" "vertical_slide_morph=" << (c.vertical_slide_morph ? "true" : "false") << "\n" "# (0.15-0.95; starting size of the large lyric during the vertical morph)\n" "vertical_slide_start_scale=" << c.vertical_slide_start_scale << "\n" "# (0.05-1.0; brightness of the small inactive text at the start of the morph)\n" "vertical_slide_source_alpha=" << c.vertical_slide_source_alpha << "\n" "# (0-8 rows; extra starting gap from the focused block)\n" "vertical_slide_source_gap=" << c.vertical_slide_source_gap << "\n\n" "# Role-specific RGB lyric colours (0-255 for all RGB settings)\n" "focus_r=" << c.focus_r << "\nfocus_g=" << c.focus_g << "\nfocus_b=" << c.focus_b << "\n" "context_r=" << c.context_r << "\ncontext_g=" << c.context_g << "\ncontext_b=" << c.context_b << "\n" "concurrent_r=" << c.concurrent_r << "\nconcurrent_g=" << c.concurrent_g << "\nconcurrent_b=" << c.concurrent_b << "\n" "background_vocal_r=" << c.background_vocal_r << "\nbackground_vocal_g=" << c.background_vocal_g << "\nbackground_vocal_b=" << c.background_vocal_b << "\n" "waiting_r=" << c.waiting_r << "\nwaiting_g=" << c.waiting_g << "\nwaiting_b=" << c.waiting_b << "\n" "transition_r=" << c.transition_r << "\ntransition_g=" << c.transition_g << "\ntransition_b=" << c.transition_b << "\n" "status_r=" << c.status_r << "\nstatus_g=" << c.status_g << "\nstatus_b=" << c.status_b << "\n\n" "# Playback synchronization\n" "layer_transition_style=" << c.layer_transition_style << "\n" "layer_transition_seconds=" << c.layer_transition_seconds << "\n" "layer_explode_columns=" << c.layer_explode_columns << "\n" "layer_explode_rows=" << c.layer_explode_rows << "\n" "layer_fade_seconds=" << c.layer_fade_seconds << "\n" "# (-3000..3000 milliseconds; positive = lyrics earlier)\n" "sync_offset_ms=" << c.sync_offset_ms << "\n" "# (30-1000 milliseconds; 50 recommended for pause/resume accuracy)\n" "sync_poll_ms=" << c.sync_poll_ms << "\n" "# (0-80 milliseconds)\n" "sync_deadzone_ms=" << c.sync_deadzone_ms << "\n" "# (100-2000 milliseconds)\n" "sync_seek_threshold_ms=" << c.sync_seek_threshold_ms << "\n" "# (10-1000 milliseconds; legacy compatibility, observations are not rejected)\n" "sync_max_rtt_ms=" << c.sync_max_rtt_ms << "\n" "# (0.10-1.0)\n" "sync_correction=" << c.sync_correction << "\n" "# (response,midpoint; response is recommended for Cider)\n" "sync_sample_point=" << c.sync_sample_point << "\n" "# (true,false; legacy setting; state changes always re-anchor)\n" "sync_resync_on_state_change=" << (c.sync_resync_on_state_change ? "true" : "false") << "\n" "# (30-500 milliseconds; temporary fast sampling after song changes)\n" "track_change_poll_ms=" << c.track_change_poll_ms << "\n" "# (0.2-5.0 seconds)\n" "track_change_sync_seconds=" << c.track_change_sync_seconds << "\n" "# (50-1000 milliseconds; retry cadence while new-song lyrics are loading)\n" "lyrics_change_retry_ms=" << c.lyrics_change_retry_ms << "\n" "# (200-5000 milliseconds; legacy compatibility)\n" "playback_poll_ms=" << c.playback_poll_ms << "\n" "# (700-10000 milliseconds; steady-state lyric refresh)\n" "lyrics_poll_ms=" << c.lyrics_poll_ms << "\n\n" "# Terminal / fallback behavior\n" "# (true,false)\n" "estimate_unsynced=" << (c.estimate_unsynced ? "true" : "false") << "\n" "# (true,false)\n" "alternate_screen=" << (c.alternate_screen ? "true" : "false") << "\n" "# (true,false; true preserves terminal acrylic/transparency)\n" "use_terminal_background=" << (c.use_terminal_background ? "true" : "false") << "\n" "background_r=" << c.background_r << "\nbackground_g=" << c.background_g << "\nbackground_b=" << c.background_b << "\n" "# (1-3; legacy compatibility, does not duplicate characters)\n" "text_scale=" << c.text_scale << "\n\n" "# Legacy color aliases (kept for old configs; role-specific colors above are used for rendering)\n" "primary_r=" << c.primary_r << "\nprimary_g=" << c.primary_g << "\nprimary_b=" << c.primary_b << "\n" "secondary_r=" << c.secondary_r << "\nsecondary_g=" << c.secondary_g << "\nsecondary_b=" << c.secondary_b << "\n";
-    f.flush();
-    if(!f) { f.close(); std::filesystem::remove(temporary,ec); return false; }
-    f.close();
-    if(!f) { std::filesystem::remove(temporary,ec); return false; }
+    std::filesystem::create_directories(path.parent_path(),ec);
+    if(ec) return false;
+    auto lock_path = path; lock_path += ".lock";
 #ifdef _WIN32
-    if(!MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { std::filesystem::remove(temporary,ec); return false; }
+    struct Lock { HANDLE handle = INVALID_HANDLE_VALUE; ~Lock(){if(handle != INVALID_HANDLE_VALUE) CloseHandle(handle);} } lock;
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    while(g_running && Clock::now() < deadline) { lock.handle = CreateFileW(lock_path.c_str(),GENERIC_READ | GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr); if(lock.handle != INVALID_HANDLE_VALUE) break; std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+    if(lock.handle == INVALID_HANDLE_VALUE) return false;
+    const auto process_id = GetCurrentProcessId();
 #else
+    struct Lock { int fd = -1; ~Lock(){if(fd >= 0) { flock(fd,LOCK_UN); close(fd); }} } lock;
+    lock.fd = open(lock_path.c_str(),O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW,0600);
+    if(lock.fd < 0) return false;
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    while(flock(lock.fd,LOCK_EX | LOCK_NB) != 0) { if(!g_running || Clock::now() >= deadline || (errno != EWOULDBLOCK && errno != EINTR)) return false; std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+    const auto process_id = getpid();
+#endif
+    const bool exists = std::filesystem::exists(path,ec);
+    if(ec) return false;
+    if(exists && !token_only) return true;
+    std::string content;
+    if(exists) {
+        std::ifstream input(path,std::ios::binary);
+        if(!input) return false;
+        std::string original((std::istreambuf_iterator<char>(input)),{});
+        if(input.bad() || original.size() > 1024 * 1024) return false;
+        size_t position = 0;
+        bool found = false;
+        while(position < original.size()) {
+            const size_t end = original.find('\n',position),count = end == std::string::npos ? original.size() - position : end - position + 1;
+            const std::string line = original.substr(position,count); const size_t eq = line.find('=');
+            if(eq != std::string::npos && lower_ascii(trim(line.substr(0,eq))) == "apptoken") {
+                if(found || trim(line.substr(eq + 1)) != expected_token) return false;
+                content += "apptoken=" + c.apptoken + (line.find("\r\n") != std::string::npos ? "\r\n" : "\n"); found = true;
+            } else content += line;
+            position += count;
+        }
+        if(!found) { if(!expected_token.empty()) return false; if(!content.empty() && content.back() != '\n') content += '\n'; content += "apptoken=" + c.apptoken + '\n'; }
+    } else content = serialize_config(c);
+    static std::atomic<unsigned long> sequence{0};
+    auto temporary = path; temporary += ".tmp." + std::to_string(process_id) + "." + std::to_string(sequence.fetch_add(1));
+#ifdef _WIN32
+    HANDLE file = CreateFileW(temporary.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0; const bool ok = WriteFile(file,content.data(),static_cast<DWORD>(content.size()),&written,nullptr) && written == content.size() && FlushFileBuffers(file);
+    CloseHandle(file);
+    if(!ok || !MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { std::filesystem::remove(temporary,ec); return false; }
+#else
+    const int file = open(temporary.c_str(),O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,0600);
+    if(file < 0) return false;
+    size_t written = 0;
+    while(written < content.size()) { const ssize_t count = write(file,content.data() + written,content.size() - written); if(count < 0 && errno == EINTR) continue; if(count <= 0) break; written += static_cast<size_t>(count); }
+    const bool ok = written == content.size() && fsync(file) == 0;
+    const int closed = close(file);
+    if(!ok || closed != 0) { std::filesystem::remove(temporary,ec); return false; }
     std::filesystem::rename(temporary,path,ec);
     if(ec) { std::filesystem::remove(temporary,ec); return false; }
+    const int directory = open(path.parent_path().c_str(),O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if(directory < 0) return false;
+    const bool durable = fsync(directory) == 0; close(directory);
+    if(!durable) return false;
 #endif
     return true;
 }
@@ -468,145 +479,51 @@ double finite_number(const std::string& text) {
     return value;
 }
 int integer_number(const std::string& text) { size_t consumed = 0; const int value = std::stoi(text,&consumed); if(consumed != text.size()) throw std::invalid_argument("Invalid integer"); return value; }
+thread_local std::vector<ConfigDiagnostic> g_config_diagnostics;
 Config load_config(const std::filesystem::path& path,bool create_if_missing,const Config* fallback) {
+    g_config_diagnostics.clear();
     Config c = fallback ? *fallback : Config{};
     std::ifstream f(path,std::ios::binary);
     if(!f) {
-        if(create_if_missing) save_config(c,path);
+        if(create_if_missing && !std::filesystem::exists(path) && save_config(c,path)) return c;
+        g_config_diagnostics.push_back({0,{}, {},"Cannot read or create configuration"});
+        std::cerr << terminal_text(path.string()) << ": Cannot read or create configuration\n";
         return c;
     }
     std::string line;
+    size_t line_number = 0;
+    std::set<std::string> seen;
     while(std::getline(f,line)) {
-        if(!line.empty() && line.back() == '\r') line.pop_back();
+        ++line_number;
+        if(line.size() > 16384 || line_number > 4096) { g_config_diagnostics.push_back({line_number,{}, {},"Configuration exceeds size limits"}); break; }
         line = trim(line);
         if(line.empty() || line[0] == '#' || line[0] == ';') continue;
-        size_t eq = line.find('=');
-        if(eq == std::string::npos) continue;
-        std::string key = lower_ascii(trim(line.substr(0,eq)));
-        std::string value = trim(line.substr(eq + 1));
+        const size_t eq = line.find('=');
+        if(eq == std::string::npos) { g_config_diagnostics.push_back({line_number,{}, {},"Expected key=value"}); continue; }
+        const std::string key = lower_ascii(trim(line.substr(0,eq))),value = trim(line.substr(eq + 1));
+        const auto field = std::find_if(config_schema().begin(),config_schema().end(),[&](const ConfigField& item){return key == item.key;});
+        if(field == config_schema().end()) continue;
         try {
-            if(key == "apptoken") c.apptoken = value;
-            else if(key == "auto_authorize") c.auto_authorize = parse_bool_text(value,c.auto_authorize);
-            else if(key == "api_host") c.api_host = value;
-            else if(key == "api_port") c.api_port = integer_number(value);
-            else if(key == "connect_timeout_ms") c.connect_timeout_ms = integer_number(value);
-            else if(key == "fps") c.fps = integer_number(value);
-            else if(key == "fade_seconds") c.fade_seconds = finite_number(value);
-            else if(key == "letter_fade_seconds") c.letter_fade_seconds = finite_number(value);
-            else if(key == "text_scale") c.text_scale = integer_number(value);
-            else if(key == "big_font") c.big_font = parse_bool_text(value,c.big_font);
-            else if(key == "big_font_style") c.big_font_style = value;
-            else if(key == "big_font_width_scale") c.big_font_width_scale = finite_number(value);
-            else if(key == "big_font_height_scale") c.big_font_height_scale = finite_number(value);
-            else if(key == "big_font_letter_spacing") c.big_font_letter_spacing = integer_number(value);
-            else if(key == "big_font_line_gap") c.big_font_line_gap = integer_number(value);
-            else if(key == "big_font_auto_fit") c.big_font_auto_fit = parse_bool_text(value,c.big_font_auto_fit);
-            else if(key == "big_font_scale") c.big_font_scale = finite_number(value);
-            else if(key == "lock_focus_center") c.lock_focus_center = parse_bool_text(value,c.lock_focus_center);
-            else if(key == "context_auto") c.context_auto = parse_bool_text(value,c.context_auto);
-            else if(key == "context_before") c.context_before = integer_number(value);
-            else if(key == "context_after") c.context_after = integer_number(value);
-            else if(key == "context_max_lines") c.context_max_lines = integer_number(value);
-            else if(key == "context_edge_margin") c.context_edge_margin = integer_number(value);
-            else if(key == "context_focus_gap") c.context_focus_gap = integer_number(value);
-            else if(key == "context_alpha") c.context_alpha = finite_number(value);
-            else if(key == "context_layout") c.context_layout = value;
-            else if(key == "context_spread") c.context_spread = parse_bool_text(value,c.context_spread);
-            else if(key == "focus_dim_alpha") c.focus_dim_alpha = finite_number(value);
-            else if(key == "layer_alpha") c.layer_alpha = finite_number(value);
-            else if(key == "concurrent_alpha") c.concurrent_alpha = finite_number(value);
-            else if(key == "multilayer_lyrics") c.multilayer_lyrics = parse_bool_text(value,c.multilayer_lyrics);
-            else if(key == "multilayer_auto_fit") c.multilayer_auto_fit = parse_bool_text(value,c.multilayer_auto_fit);
-            else if(key == "max_active_layers") c.max_active_layers = integer_number(value);
-            else if(key == "active_layer_gap") c.active_layer_gap = integer_number(value);
-            else if(key == "active_layer_spacing") c.active_layer_spacing = integer_number(value);
-            else if(key == "synchronized_output") c.synchronized_output = parse_bool_text(value,c.synchronized_output);
-            else if(key == "color_steps") c.color_steps = integer_number(value);
-            else if(key == "resize_poll_ms") c.resize_poll_ms = integer_number(value);
-            else if(key == "config_reload_ms") c.config_reload_ms = integer_number(value);
-            else if(key == "bold_text") c.bold_text = parse_bool_text(value,c.bold_text);
-            else if(key == "waiting_animation") c.waiting_animation = parse_bool_text(value,c.waiting_animation);
-            else if(key == "waiting_min_gap") c.waiting_min_gap = finite_number(value);
-            else if(key == "waiting_dot_period") c.waiting_dot_period = finite_number(value);
-            else if(key == "waiting_bounce_rows") c.waiting_bounce_rows = integer_number(value);
-            else if(key == "waiting_explode_seconds") c.waiting_explode_seconds = finite_number(value);
-            else if(key == "waiting_explode_columns") c.waiting_explode_columns = integer_number(value);
-            else if(key == "song_transition_style") c.song_transition_style = value;
-            else if(key == "song_transition_seconds") c.song_transition_seconds = finite_number(value);
-            else if(key == "line_transition_style") c.line_transition_style = value;
-            else if(key == "line_transition_seconds") c.line_transition_seconds = finite_number(value);
-            else if(key == "line_transition_columns") c.line_transition_columns = integer_number(value);
-            else if(key == "line_transition_rows") c.line_transition_rows = integer_number(value);
-            else if(key == "line_transition_particles") c.line_transition_particles = integer_number(value);
-            else if(key == "line_transition_easing") c.line_transition_easing = value;
-            else if(key == "transition_soft_edge_cells") c.transition_soft_edge_cells = finite_number(value);
-            else if(key == "transition_motion_blur") c.transition_motion_blur = parse_bool_text(value,c.transition_motion_blur);
-            else if(key == "transition_motion_blur_strength") c.transition_motion_blur_strength = finite_number(value);
-            else if(key == "vertical_slide_morph") c.vertical_slide_morph = parse_bool_text(value,c.vertical_slide_morph);
-            else if(key == "vertical_slide_start_scale") c.vertical_slide_start_scale = finite_number(value);
-            else if(key == "vertical_slide_source_alpha") c.vertical_slide_source_alpha = finite_number(value);
-            else if(key == "vertical_slide_source_gap") c.vertical_slide_source_gap = integer_number(value);
-            else if(key == "layer_transition_style") c.layer_transition_style = value;
-            else if(key == "layer_transition_seconds") c.layer_transition_seconds = finite_number(value);
-            else if(key == "layer_explode_columns") c.layer_explode_columns = finite_number(value);
-            else if(key == "layer_explode_rows") c.layer_explode_rows = finite_number(value);
-            else if(key == "layer_fade_seconds") c.layer_fade_seconds = finite_number(value);
-            else if(key == "sync_poll_ms") c.sync_poll_ms = integer_number(value);
-            else if(key == "sync_deadzone_ms") c.sync_deadzone_ms = integer_number(value);
-            else if(key == "sync_seek_threshold_ms") c.sync_seek_threshold_ms = integer_number(value);
-            else if(key == "sync_max_rtt_ms") c.sync_max_rtt_ms = integer_number(value);
-            else if(key == "sync_correction") c.sync_correction = finite_number(value);
-            else if(key == "sync_sample_point") c.sync_sample_point = value;
-            else if(key == "sync_resync_on_state_change") c.sync_resync_on_state_change = parse_bool_text(value,c.sync_resync_on_state_change);
-            else if(key == "playback_poll_ms") c.playback_poll_ms = integer_number(value);
-            else if(key == "lyrics_poll_ms") c.lyrics_poll_ms = integer_number(value);
-            else if(key == "sync_offset_ms") c.sync_offset_ms = integer_number(value);
-            else if(key == "track_change_poll_ms") c.track_change_poll_ms = integer_number(value);
-            else if(key == "track_change_sync_seconds") c.track_change_sync_seconds = finite_number(value);
-            else if(key == "lyrics_change_retry_ms") c.lyrics_change_retry_ms = integer_number(value);
-            else if(key == "letter_by_letter") c.letter_by_letter = parse_bool_text(value,c.letter_by_letter);
-            else if(key == "estimate_unsynced") c.estimate_unsynced = parse_bool_text(value,c.estimate_unsynced);
-            else if(key == "show_previous") c.show_previous = parse_bool_text(value,c.show_previous);
-            else if(key == "show_next") c.show_next = parse_bool_text(value,c.show_next);
-            else if(key == "line_spacing") c.line_spacing = integer_number(value);
-            else if(key == "horizontal_padding") c.horizontal_padding = integer_number(value);
-            else if(key == "alternate_screen") c.alternate_screen = parse_bool_text(value,c.alternate_screen);
-            else if(key == "use_terminal_background") c.use_terminal_background = parse_bool_text(value,c.use_terminal_background);
-            else if(key == "background_r") c.background_r = integer_number(value);
-            else if(key == "background_g") c.background_g = integer_number(value);
-            else if(key == "background_b") c.background_b = integer_number(value);
-            else if(key == "focus_r") c.focus_r = integer_number(value);
-            else if(key == "focus_g") c.focus_g = integer_number(value);
-            else if(key == "focus_b") c.focus_b = integer_number(value);
-            else if(key == "context_r") c.context_r = integer_number(value);
-            else if(key == "context_g") c.context_g = integer_number(value);
-            else if(key == "context_b") c.context_b = integer_number(value);
-            else if(key == "concurrent_r") c.concurrent_r = integer_number(value);
-            else if(key == "concurrent_g") c.concurrent_g = integer_number(value);
-            else if(key == "concurrent_b") c.concurrent_b = integer_number(value);
-            else if(key == "background_vocal_r") c.background_vocal_r = integer_number(value);
-            else if(key == "background_vocal_g") c.background_vocal_g = integer_number(value);
-            else if(key == "background_vocal_b") c.background_vocal_b = integer_number(value);
-            else if(key == "waiting_r") c.waiting_r = integer_number(value);
-            else if(key == "waiting_g") c.waiting_g = integer_number(value);
-            else if(key == "waiting_b") c.waiting_b = integer_number(value);
-            else if(key == "transition_r") c.transition_r = integer_number(value);
-            else if(key == "transition_g") c.transition_g = integer_number(value);
-            else if(key == "transition_b") c.transition_b = integer_number(value);
-            else if(key == "status_r") c.status_r = integer_number(value);
-            else if(key == "status_g") c.status_g = integer_number(value);
-            else if(key == "status_b") c.status_b = integer_number(value);
-            else if(key == "primary_r") c.primary_r = integer_number(value);
-            else if(key == "primary_g") c.primary_g = integer_number(value);
-            else if(key == "primary_b") c.primary_b = integer_number(value);
-            else if(key == "secondary_r") c.secondary_r = integer_number(value);
-            else if(key == "secondary_g") c.secondary_g = integer_number(value);
-            else if(key == "secondary_b") c.secondary_b = integer_number(value);
-        } catch(...) {
-        }
+            if(!seen.insert(key).second) throw std::invalid_argument("Duplicate setting");
+            std::visit([&](auto member) {
+                using T = std::decay_t<decltype(c.*member)>;
+                if constexpr(std::is_same_v<T,std::string>) {
+                    std::string text = *field->choices ? lower_ascii(value) : value;
+                    if(*field->choices && ("|" + std::string(field->choices) + "|").find("|" + text + "|") == std::string::npos) throw std::invalid_argument("Unsupported option");
+                    if(key == "api_host" && text.empty()) throw std::invalid_argument("Host cannot be empty");
+                    c.*member = text;
+                } else if constexpr(std::is_same_v<T,bool>) c.*member = parse_bool_text(value,false);
+                else {
+                    const T parsed = [&] { if constexpr(std::is_same_v<T,int>) return integer_number(value); else return finite_number(value); }();
+                    if(!(field->allow_zero && parsed == 0) && (static_cast<double>(parsed) < field->minimum || static_cast<double>(parsed) > field->maximum)) throw std::out_of_range("Value outside allowed range");
+                    c.*member = parsed;
+                }
+            },field->member);
+        } catch(const std::exception& error) { g_config_diagnostics.push_back({line_number,key,key == "apptoken" ? "<redacted>" : terminal_text(value),error.what()}); }
     }
-    clamp_config(c);
-    return c;
+    if(f.bad()) g_config_diagnostics.push_back({line_number,{}, {},"Configuration read failed"});
+    for(const auto& error : g_config_diagnostics) std::cerr << path.string() << ':' << error.line << ": " << error.key << " " << error.value << ": " << error.reason << '\n';
+    return g_config_diagnostics.empty() ? c : fallback ? *fallback : Config{};
 }
 void set_api_endpoint(const Config& c) {
     std::lock_guard<std::mutex> lock(g_api_mutex);
@@ -822,6 +739,16 @@ void close_socket(socket_t s) {
     close(s);
 #endif
 }
+int wait_socket(socket_t sock,bool writing,int milliseconds) {
+#ifdef _WIN32
+    fd_set ready,errors; FD_ZERO(&ready); FD_ZERO(&errors); FD_SET(sock,&ready); FD_SET(sock,&errors);
+    timeval timeout{}; timeout.tv_sec = milliseconds / 1000; timeout.tv_usec = (milliseconds % 1000) * 1000;
+    return select(0,writing ? nullptr : &ready,writing ? &ready : nullptr,&errors,&timeout);
+#else
+    pollfd descriptor{sock,static_cast<short>(writing ? POLLOUT : POLLIN),0};
+    return poll(&descriptor,1,milliseconds);
+#endif
+}
 bool socket_retryable() {
 #ifdef _WIN32
     const int error = WSAGetLastError();
@@ -833,9 +760,7 @@ bool socket_retryable() {
 bool send_all(socket_t s,const std::string& data,Clock::time_point deadline,const std::function<bool()>& cancelled) {
     size_t sent = 0;
     while(sent < data.size() && g_running && !(cancelled && cancelled()) && Clock::now() < deadline) {
-        fd_set writable; FD_ZERO(&writable); FD_SET(s,&writable);
-        timeval wait{}; wait.tv_usec = 50000;
-        const int ready = select(static_cast<int>(s + 1),nullptr,&writable,nullptr,&wait);
+        const int ready = wait_socket(s,true,50);
         if(ready == 0) continue;
         if(ready < 0) { if(socket_retryable()) continue; return false; }
 #ifdef _WIN32
@@ -883,11 +808,6 @@ struct ChunkDecoder {
         return ChunkStatus::Incomplete;
     }
 };
-std::optional<std::string> decode_chunked(const std::string& in) {
-    ChunkDecoder decoder;
-    if(decoder.update(in) != ChunkStatus::Complete) return std::nullopt;
-    return std::move(decoder.body);
-}
 std::string last_socket_error_text() {
 #ifdef _WIN32
     const int code = WSAGetLastError();
@@ -908,7 +828,7 @@ std::string last_socket_error_text() {
 std::string endpoint_label() {
     const ApiEndpoint api = api_endpoint_snapshot();
     const bool needs_brackets = api.host.find(':') != std::string::npos && !(api.host.size() >= 2 && api.host.front() == '[' && api.host.back() == ']');
-    return std::string("http://") + (needs_brackets ? "[" + api.host + "]" : api.host) + ":" + std::to_string(api.port);
+    return std::string("http://") + (needs_brackets ? "[" + terminal_text(api.host) + "]" : terminal_text(api.host)) + ":" + std::to_string(api.port);
 }
 bool connect_with_timeout(socket_t sock,const sockaddr* address,socket_length_t length,int timeout_ms,const std::function<bool()>& cancelled) {
 #ifdef _WIN32
@@ -927,11 +847,14 @@ bool connect_with_timeout(socket_t sock,const sockaddr* address,socket_length_t 
     if(pending) {
         const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
         while(g_running && !(cancelled && cancelled()) && Clock::now() < deadline) {
-            fd_set writable,errors;
-            FD_ZERO(&writable); FD_ZERO(&errors); FD_SET(sock,&writable); FD_SET(sock,&errors);
-            timeval timeout{}; timeout.tv_usec = 50000;
-            const int ready = select(static_cast<int>(sock + 1),nullptr,&writable,&errors,&timeout);
-            if(ready > 0) { int error = 0; socket_length_t size = sizeof(error); connected = getsockopt(sock,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&error),&size) == 0 && error == 0; break; }
+            const int ready = wait_socket(sock,true,50);
+            if(ready > 0) { int error = 0; socket_length_t size = sizeof(error); connected = getsockopt(sock,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&error),&size) == 0 && error == 0;
+#ifdef _WIN32
+                if(error) WSASetLastError(error);
+#else
+                if(error) errno = error;
+#endif
+                break; }
             if(ready < 0) break;
         }
     }
@@ -943,21 +866,29 @@ std::optional<HttpResponse> http_request(const std::string& method,const std::st
     if(timeout_ms < 0) timeout_ms = api.timeout_ms;
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
     if(token.find_first_of("\r\n") != std::string::npos || api.host.find_first_of("\r\n") != std::string::npos) { g_http_error = "Invalid HTTP header value"; return std::nullopt; }
-    struct AddressCache { std::string host; int port = 0; Clock::time_point expires{}; std::shared_ptr<addrinfo> addresses; };
+    struct SocketAddress { sockaddr_storage value{}; socket_length_t length = 0; int family = AF_UNSPEC; };
+    struct AddressCache { std::string host; int port = 0; std::vector<SocketAddress> addresses; };
     static thread_local AddressCache cache;
-    if(cache.host != api.host || cache.port != api.port || Clock::now() >= cache.expires) cache.addresses.reset();
-    if(!cache.addresses) {
-        addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_protocol = IPPROTO_TCP;
-        addrinfo* resolved = nullptr;
-        const int gai = getaddrinfo(api.host.c_str(),std::to_string(api.port).c_str(),&hints,&resolved);
-        if(gai != 0 || !resolved) { if(resolved) freeaddrinfo(resolved); g_http_error = "Host resolution failed for " + api.host + " (getaddrinfo " + std::to_string(gai) + ")"; return std::nullopt; }
-        cache.addresses = std::shared_ptr<addrinfo>(resolved,freeaddrinfo); cache.host = api.host; cache.port = api.port; cache.expires = Clock::now() + std::chrono::minutes(5);
+    if(cache.host != api.host || cache.port != api.port) cache.addresses.clear();
+    if(cache.addresses.empty()) {
+        std::string host = lower_ascii(trim(api.host));
+        if(host.size() > 2 && host.front() == '[' && host.back() == ']') host = host.substr(1,host.size() - 2);
+        const std::vector<std::string> hosts = host == "localhost" ? std::vector<std::string>{"127.0.0.1","::1"} : std::vector<std::string>{host};
+        for(const auto& name : hosts) {
+            SocketAddress address;
+            sockaddr_in ipv4{}; sockaddr_in6 ipv6{};
+            if(inet_pton(AF_INET,name.c_str(),&ipv4.sin_addr) == 1 && (ntohl(ipv4.sin_addr.s_addr) >> 24) == 127) { ipv4.sin_family = AF_INET; ipv4.sin_port = htons(static_cast<unsigned short>(api.port)); std::memcpy(&address.value,&ipv4,sizeof(ipv4)); address.length = sizeof(ipv4); address.family = AF_INET; }
+            else if(inet_pton(AF_INET6,name.c_str(),&ipv6.sin6_addr) == 1 && IN6_IS_ADDR_LOOPBACK(&ipv6.sin6_addr)) { ipv6.sin6_family = AF_INET6; ipv6.sin6_port = htons(static_cast<unsigned short>(api.port)); std::memcpy(&address.value,&ipv6,sizeof(ipv6)); address.length = sizeof(ipv6); address.family = AF_INET6; }
+            else { cache.addresses.clear(); g_http_error = "Plain HTTP is restricted to loopback. Use localhost, 127.x.x.x, ::1, or a local secure tunnel."; return std::nullopt; }
+            cache.addresses.push_back(address);
+        }
+        cache.host = api.host; cache.port = api.port;
     }
     socket_t sock = kInvalidSocket;
     std::vector<std::string> attempts;
-    for(addrinfo* ai = cache.addresses.get(); ai; ai = ai->ai_next) {
+    for(const auto& address : cache.addresses) {
         if(!g_running || (cancelled && cancelled()) || Clock::now() >= deadline) break;
-        socket_t candidate = socket(ai->ai_family,ai->ai_socktype,ai->ai_protocol);
+        socket_t candidate = socket(address.family,SOCK_STREAM,IPPROTO_TCP);
         if(candidate == kInvalidSocket) continue;
 #ifdef _WIN32
         DWORD timeout = static_cast<DWORD>(timeout_ms);
@@ -971,10 +902,10 @@ std::optional<HttpResponse> http_request(const std::string& method,const std::st
         setsockopt(candidate,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
 #endif
         char numeric[NI_MAXHOST]{};
-        if(getnameinfo(ai->ai_addr,static_cast<socket_length_t>(ai->ai_addrlen),numeric,sizeof(numeric),nullptr,0,NI_NUMERICHOST) != 0) {
+        if(getnameinfo(reinterpret_cast<const sockaddr*>(&address.value),address.length,numeric,sizeof(numeric),nullptr,0,NI_NUMERICHOST) != 0) {
             numeric[0] = '?'; numeric[1] = '\0';
         }
-        if(connect_with_timeout(candidate,ai->ai_addr,static_cast<socket_length_t>(ai->ai_addrlen),static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count()),cancelled)) {
+        if(connect_with_timeout(candidate,reinterpret_cast<const sockaddr*>(&address.value),address.length,static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count()),cancelled)) {
             sock = candidate;
             break;
         }
@@ -982,7 +913,7 @@ std::optional<HttpResponse> http_request(const std::string& method,const std::st
         close_socket(candidate);
     }
     if(sock == kInvalidSocket) {
-        cache.addresses.reset();
+        cache.addresses.clear();
         std::ostringstream e;
         e << "Could not connect to " << endpoint_label();
         if(!attempts.empty()) {
@@ -1022,9 +953,7 @@ std::optional<HttpResponse> http_request(const std::string& method,const std::st
         if(!g_running || (cancelled && cancelled())) { close_socket(sock); return std::nullopt; }
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
         if(remaining <= 0) { g_http_error = "HTTP response timed out"; close_socket(sock); return std::nullopt; }
-        fd_set readable; FD_ZERO(&readable); FD_SET(sock,&readable);
-        timeval wait{}; wait.tv_usec = static_cast<long>(std::min<std::int64_t>(50,remaining) * 1000);
-        const int ready = select(static_cast<int>(sock + 1),&readable,nullptr,nullptr,&wait);
+        const int ready = wait_socket(sock,false,static_cast<int>(std::min<std::int64_t>(50,remaining)));
         if(ready == 0) continue;
         if(ready < 0) {
 #ifndef _WIN32
@@ -1112,6 +1041,7 @@ std::string string_from_any(const Json* obj,const std::vector<std::string>& keys
     return {};
 }
 std::optional<Lyrics> parse_lyrics_payload(const std::string& body) {
+    if(body.size() > 2 * 1024 * 1024) { g_http_error = "Lyrics payload exceeds 2 MiB"; return std::nullopt; }
     auto root = parse_json(body);
     if(!root) return std::nullopt;
     const Json* data = root->get("data");
@@ -1123,6 +1053,14 @@ std::optional<Lyrics> parse_lyrics_payload(const std::string& body) {
     lyrics.timing_type = get_string(source,"timingType","None");
     const Json* lines = data->get("lines");
     if(!lines || !lines->is_array()) return lyrics;
+    if(lines->items().size() > 2000) { g_http_error = "Lyrics exceed 2000 lines"; return std::nullopt; }
+    size_t total_text = 0,total_words = 0;
+    for(const auto& item : lines->items()) {
+        const std::string text = get_string(&item,"text"); total_text += text.size();
+        const Json* words = item.get("words");
+        if(words && words->is_array()) { total_words += words->items().size(); if(words->items().size() > 512) { g_http_error = "Lyric line exceeds 512 words"; return std::nullopt; } for(const auto& word : words->items()) if(string_from_any(&word,{"text","word","value"}).size() > 1024) { g_http_error = "Lyric word exceeds 1024 bytes"; return std::nullopt; } }
+        if(text.size() > 4096 || total_text > 262144 || total_words > 20000) { g_http_error = "Lyrics exceed text/word rendering limits"; return std::nullopt; }
+    }
     for(const Json& item : lines->items()) {
         if(!item.is_object()) continue;
         LyricLine line;
@@ -1132,7 +1070,6 @@ std::optional<Lyrics> parse_lyrics_payload(const std::string& body) {
         line.empty = get_bool(&item,"empty",line.text.empty());
         line.is_duet = get_bool(&item,"isDuet",false);
         line.is_background = get_bool(&item,"isBackground",false);
-        line.song_part = get_string(&item,"songPart");
         const Json* words = item.get("words");
         if(words && words->is_array()) {
             for(const Json& wi : words->items()) {
@@ -1188,19 +1125,31 @@ void normalize_line_timings(Lyrics& lyrics,double duration,bool estimate_unsynce
         }
     }
 }
-std::optional<Playback> fetch_playback(const std::string& token) {
+enum class PlaybackFailure { None,Network,Unauthorized,Server,InvalidResponse };
+struct PlaybackFetch {
+    std::optional<Playback> value;
+    PlaybackFailure failure = PlaybackFailure::None;
+    std::string message;
+    explicit operator bool() const { return value.has_value(); }
+    Playback& operator*(){return *value;}
+    const Playback* operator->() const { return &*value; }
+};
+PlaybackFetch fetch_playback(const std::string& token) {
     const auto request_start = Clock::now();
     auto r = http_request("GET","/api/v2/playback",token);
     const auto request_end = Clock::now();
-    if(!r || r->status != 200) return std::nullopt;
+    if(!r) return {std::nullopt,PlaybackFailure::Network,"Cider connection failed: " + g_http_error};
+    if(r->status == 401 || r->status == 403) return {std::nullopt,PlaybackFailure::Unauthorized,"Cider token needs playback access; update apptoken or restart to authorize"};
+    if(r->status != 200) return {std::nullopt,PlaybackFailure::Server,"Cider HTTP " + std::to_string(r->status) + ": " + api_error_message(*r)};
     auto root = parse_json(r->body);
-    if(!root) return std::nullopt;
+    if(!root) return {std::nullopt,PlaybackFailure::InvalidResponse,"Invalid Cider playback response"};
     const Json* data = root->get("data");
-    if(!data) return std::nullopt;
+    if(!data) return {std::nullopt,PlaybackFailure::InvalidResponse,"Invalid Cider playback response"};
     Playback p;
     p.observed_at = request_end;
     p.observation_rtt = std::chrono::duration<double>(request_end - request_start).count();
-    p.state = get_string(data,"state","stopped");
+    p.state = get_string(data,"state");
+    if(p.state.empty()) return {std::nullopt,PlaybackFailure::InvalidResponse,"Cider playback response is missing state"};
     p.rate = get_number(data,"rate",1.0);
     const Json* now_playing = data->get("nowPlaying");
     p.track_id = string_from_any(now_playing,{"id","songId"});
@@ -1210,11 +1159,10 @@ std::optional<Playback> fetch_playback(const std::string& token) {
     p.album = get_string(now_playing,"albumName");
     const Json* time = data->get("time");
     auto current = number_from_any(time,{"currentTime"});
-    if(!current && !(playback_track_key(p).empty() && (lower_ascii(p.state) == "stopped" || lower_ascii(p.state) == "stop"))) return std::nullopt;
+    if(!current && !(playback_track_key(p).empty() && (lower_ascii(p.state) == "stopped" || lower_ascii(p.state) == "stop"))) return {std::nullopt,PlaybackFailure::InvalidResponse,"Invalid Cider playback response"};
     p.current = current.value_or(0.0);
-    p.metadata_current = p.current;
     p.duration = get_number(time,"duration",get_number(now_playing,"durationInMillis",0.0) / 1000.0);
-    if(!std::isfinite(p.current) || !std::isfinite(p.duration) || !std::isfinite(p.rate)) return std::nullopt;
+    if(!std::isfinite(p.current) || !std::isfinite(p.duration) || !std::isfinite(p.rate) || p.current < 0.0 || p.duration < 0.0 || p.rate < 0.0) return {std::nullopt,PlaybackFailure::InvalidResponse,"Invalid Cider playback response"};
     p.current = std::max(0.0,p.current);
     p.duration = std::max(0.0,p.duration);
     p.rate = std::clamp(p.rate,0.0,4.0);
@@ -1223,16 +1171,16 @@ std::optional<Playback> fetch_playback(const std::string& token) {
     else if(p.state == "stop") p.state = "stopped";
     else if(p.state == "play") p.state = "playing";
     if(p.state == "playing" && p.rate <= 0.0) p.rate = 1.0;
-    return p;
+    return {std::move(p),PlaybackFailure::None,{}};
 }
 enum class LyricsStatus { Ok,NoTrackOrLyrics,Unauthorized,Error };
 struct LyricsFetch { LyricsStatus status = LyricsStatus::Error; std::optional<Lyrics> lyrics; std::string message; };
 LyricsFetch fetch_lyrics(const std::string& token,const std::function<bool()>& cancelled = {}) {
-    auto r = http_request("GET","/api/v2/lyrics/current?words=true",token,{},6000,cancelled);
+    auto r = http_request("GET","/api/v2/lyrics/current?words=true",token,{},60000,cancelled);
     if(!r) return {LyricsStatus::Error,std::nullopt,"Cider connection failed"};
     if(r->status == 200) {
         auto lyrics = parse_lyrics_payload(r->body);
-        if(!lyrics) return {LyricsStatus::Error,std::nullopt,"Could not parse Cider lyrics response"};
+        if(!lyrics) return {LyricsStatus::Error,std::nullopt,g_http_error.empty() ? "Could not parse Cider lyrics response" : g_http_error};
         return {LyricsStatus::Ok,std::move(lyrics),{}};
     }
     if(r->status == 404 || r->status == 504) return {LyricsStatus::NoTrackOrLyrics,std::nullopt,api_error_message(*r)};
@@ -1245,7 +1193,7 @@ TokenAccess token_has_required_access(const std::string& token) {
     if(!playback) return TokenAccess::Unavailable;
     if(playback->status == 401 || playback->status == 403) return TokenAccess::Denied;
     if(playback->status != 200) return TokenAccess::Unavailable;
-    auto lyrics = http_request("GET","/api/v2/lyrics/current?words=false",token,{},6000);
+    auto lyrics = http_request("GET","/api/v2/lyrics/current?words=false",token,{},60000);
     if(!lyrics) return TokenAccess::Unavailable;
     if(lyrics->status == 401 || lyrics->status == 403) return TokenAccess::Denied;
     return lyrics->status == 200 || lyrics->status == 404 || lyrics->status == 504 ? TokenAccess::Granted : TokenAccess::Unavailable;
@@ -1263,7 +1211,9 @@ std::optional<std::string> request_token() {
     if(token.empty()) { std::cerr << "Authorization returned no token.\n"; return std::nullopt; }
     bool playback = false,lyrics = false;
     const Json* scopes = data ? data->get("scopes") : nullptr;
-    if(scopes && scopes->is_array()) {
+    if(!scopes || !scopes->is_array()) { std::cerr << "Authorization response is missing a valid scopes array.\n"; return std::nullopt; }
+    if(std::any_of(scopes->items().begin(),scopes->items().end(),[](const Json& scope){return !scope.is_string();})) { std::cerr << "Authorization scopes must contain only strings.\n"; return std::nullopt; }
+    if(scopes->is_array()) {
         for(const Json& scope : scopes->items()) if(scope.is_string()) {
             playback = playback || scope.string() == "playback";
             lyrics = lyrics || scope.string() == "lyrics";
@@ -1273,6 +1223,7 @@ std::optional<std::string> request_token() {
             return std::nullopt;
         }
     }
+    if(token_has_required_access(token) != TokenAccess::Granted) { std::cerr << "Approved token failed playback/lyrics access verification.\n"; return std::nullopt; }
     return token;
 }
 std::optional<std::string> ensure_token(Config& config,const std::filesystem::path& config_path) {
@@ -1288,8 +1239,9 @@ std::optional<std::string> ensure_token(Config& config,const std::filesystem::pa
     }
     auto requested = request_token();
     if(!requested) return std::nullopt;
+    const std::string previous_token = config.apptoken;
     config.apptoken = *requested;
-    if(!save_config(config,config_path)) { std::cerr << "Could not save the token. It will be used for this session only.\n"; return requested; }
+    if(!save_config(config,config_path,true,previous_token)) { std::cerr << "Could not safely save token: the config changed or the write failed.\n"; return std::nullopt; }
     std::cerr << "Saved the Cider apptoken to:\n" << config_path.string() << "\n";
     return requested;
 }
@@ -1334,7 +1286,6 @@ bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sam
     const double previous_position = playback_position(shared.playback,shared.playback_sample_time,sample,shared.clock_correction,config);
     if(fetched.state != "stopped" && playback_track_key(fetched).empty() && !shared.track_key.empty()) {
         fetched.track_id = shared.playback.track_id; fetched.name = shared.playback.name; fetched.artist = shared.playback.artist; fetched.album = shared.playback.album;
-        if(fetched.state == "stopped") { fetched.current = previous_position; fetched.duration = shared.playback.duration; }
     }
     std::string key = playback_track_key(fetched);
     const bool same_metadata = !fetched.name.empty() && !fetched.artist.empty() && fetched.name == shared.playback.name && fetched.artist == shared.playback.artist && fetched.album == shared.playback.album && std::abs(fetched.duration - shared.playback.duration) < 1.0;
@@ -1358,10 +1309,9 @@ bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sam
     if(reset) {
         if(!shared.pending_restart) shared.pending_restart = sample;
         const double pending_seconds = std::chrono::duration<double>(sample - *shared.pending_restart).count();
-        if(pending_seconds < (fetched.metadata_current >= 2.0 ? 0.15 : 0.10)) return hold();
-        if(fetched.metadata_current >= 2.0) { fetched.current = previous_position; fetched.time_coherent = false; }
+        if(pending_seconds < 0.10) return hold();
     }
-    if(!reset || fetched.metadata_current < 2.0) shared.pending_restart.reset();
+    shared.pending_restart.reset();
     shared.pending_track_key.clear(); shared.pending_track_samples = 0;
     const bool track_changed = key != shared.track_key;
     const bool state_changed = shared.have_playback && fetched.state != shared.playback.state;
@@ -1375,7 +1325,7 @@ bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sam
     const double lead = config.song_transition_seconds * 0.5 * fetched.rate;
     fetched.end_pending = continuous && !repeated && fetched.time_coherent && fetched.duration > 0.0 && std::abs(fetched.duration - shared.playback.duration) < 1.0 && raw_position >= fetched.duration - lead && raw_position <= fetched.duration + 0.1 && std::abs(raw_position - previous_position) < 1.0;
     shared.playback.transition_pending = false;
-    if(repeated) { shared.playback.duration = fetched.duration; shared.playback.observed_at = sample; shared.playback.motion_until = fetched.motion_until; shared.playback.end_pending = false; shared.playback.connection_lost = false; return was_pending; }
+    if(repeated) { shared.playback.duration = fetched.duration; shared.playback.observed_at = sample; shared.playback.motion_until = fetched.motion_until; shared.playback.end_pending = false; shared.playback.connection_lost = false; shared.playback.error_message.clear(); return was_pending; }
     shared.last_raw_position = raw_position;
     if(fetched.state == "playing" && config.sync_sample_point == "midpoint") fetched.current += std::min(0.5,(fetched.observation_rtt >= 0.0 ? fetched.observation_rtt : round_trip) * 0.5) * fetched.rate;
     const double error = previous_position - fetched.current;
@@ -1387,7 +1337,7 @@ bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sam
     }
     if(track_changed) {
         if(shared.lyrics) {
-            shared.previous_lyrics_id = shared.lyrics->id; shared.previous_lyrics_signature = shared.lyrics->signature;
+            shared.previous_lyrics_signature = shared.lyrics->signature;
             auto& cache = shared.lyrics_cache;
             cache.erase(std::remove_if(cache.begin(),cache.end(),[&](const auto& item){return item.first == shared.track_key;}),cache.end());
             cache.emplace_back(shared.track_key,shared.lyrics);
@@ -1403,6 +1353,7 @@ bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sam
     return track_changed || state_changed || was_pending;
 }
 void playback_worker(SharedRuntime& shared,ConfigStore& configs) {
+    unsigned failures = 0;
     while(g_running) {
         const Config config = configs.snapshot();
         g_request_endpoint = ApiEndpoint{config.api_host,config.api_port,config.connect_timeout_ms};
@@ -1415,12 +1366,16 @@ void playback_worker(SharedRuntime& shared,ConfigStore& configs) {
         {
             std::lock_guard<std::mutex> lock(shared.mutex);
             if(fetched && config.apptoken == current_config.apptoken && config.api_host == current_config.api_host && config.api_port == current_config.api_port) notify = apply_playback(shared,*fetched,fetched->observed_at,std::chrono::duration<double>(end - start).count(),config);
-            if(!fetched) { if(!shared.playback.connection_lost) { shared.playback.current = playback_position(shared.playback,shared.playback_sample_time,end,shared.clock_correction,config); shared.playback_sample_time = end; shared.clock_correction = 0.0; } shared.playback.connection_lost = true; shared.playback.end_pending = false; if(!shared.have_playback) shared.status = "Reconnecting to Cider…"; }
+            if(!fetched) { if(!shared.playback.connection_lost) { shared.playback.current = playback_position(shared.playback,shared.playback_sample_time,end,shared.clock_correction,config); shared.playback_sample_time = end; shared.clock_correction = 0.0; } if(fetched.failure == PlaybackFailure::Unauthorized && shared.lyrics) { shared.lyrics.reset(); ++shared.track_generation; ++shared.request_epoch; }
+                shared.playback.connection_lost = true; shared.playback.access_denied = fetched.failure == PlaybackFailure::Unauthorized; shared.playback.error_message = terminal_text(fetched.message); shared.playback.end_pending = false; if(!shared.have_playback || fetched.failure == PlaybackFailure::Unauthorized) shared.status = terminal_text(fetched.message); }
             last_change = shared.last_track_change;
         }
         if(notify) shared.cv.notify_all();
         const bool fast = std::chrono::duration<double>(end - last_change).count() < config.track_change_sync_seconds;
-        sleep_interruptibly_until(start + std::chrono::milliseconds(fast ? std::min(config.track_change_poll_ms,config.sync_poll_ms) : config.sync_poll_ms));
+        failures = fetched ? 0 : std::min(5u,failures + 1);
+        const int interval = failures ? std::min(5000,200 * (1 << (failures - 1))) + static_cast<int>(Clock::now().time_since_epoch().count() % 37) : fast ? std::min(config.track_change_poll_ms,config.sync_poll_ms) : std::max(config.sync_poll_ms,fetched->state == "paused" ? 300 : 150);
+        std::unique_lock<std::mutex> wait_lock(shared.mutex);
+        shared.cv.wait_until(wait_lock,start + std::chrono::milliseconds(interval),[&] { const auto current = configs.snapshot(); return !g_running || current.api_host != config.api_host || current.api_port != config.api_port || current.apptoken != config.apptoken; });
     }
 }
 bool accept_lyrics(SharedRuntime& shared,Lyrics lyrics,const Config& config) {
@@ -1428,18 +1383,18 @@ bool accept_lyrics(SharedRuntime& shared,Lyrics lyrics,const Config& config) {
     const std::string signature = lyrics_signature(lyrics);
     if(lyrics.lines.empty() || std::none_of(lyrics.lines.begin(),lyrics.lines.end(),[](const LyricLine& line){return !line.empty && !trim(line.text).empty();})) return false;
     const bool exact_identity = !lyrics.id.empty() && lyrics.id == shared.playback.track_id;
-    if(!exact_identity && !lyrics.id.empty() && std::find(shared.recent_track_ids.begin(),shared.recent_track_ids.end(),lyrics.id) != shared.recent_track_ids.end()) return false;
-    if(!shared.lyrics && !exact_identity) {
-        if(!shared.previous_lyrics_signature.empty() && signature == shared.previous_lyrics_signature) return false;
-        for(const auto& cached : shared.lyrics_cache) if(cached.first != shared.track_key && cached.second->signature == signature) return false;
+    const bool changed_content = shared.lyrics && signature != shared.lyrics->signature;
+    if((!shared.lyrics && !exact_identity) || changed_content) {
         if(shared.candidate_lyrics_signature == signature) ++shared.candidate_lyrics_samples;
         else { shared.candidate_lyrics_signature = signature; shared.candidate_lyrics_samples = 1; }
+        const bool previous_content = signature == shared.previous_lyrics_signature || std::any_of(shared.lyrics_cache.begin(),shared.lyrics_cache.end(),[&](const auto& entry){return entry.first != shared.track_key && entry.second->signature == signature;});
+        const bool known_other_id = !exact_identity && std::find(shared.recent_track_ids.begin(),shared.recent_track_ids.end(),lyrics.id) != shared.recent_track_ids.end();
+        if(!shared.lyrics && (previous_content || known_other_id) && std::chrono::duration<double>(Clock::now() - shared.last_track_change).count() < std::max(3.2,config.track_change_sync_seconds * 2.0)) return false;
         if(shared.candidate_lyrics_samples < 2) return false;
-    }
-    if(shared.lyrics && signature != shared.lyrics->signature) return false;
+    } else { shared.candidate_lyrics_signature.clear(); shared.candidate_lyrics_samples = 0; }
     auto timing = [](const Lyrics& value) { std::ostringstream out; out << std::setprecision(17); for(const auto& line : value.lines) { out << line.start << ',' << line.end << ';'; for(const auto& word : line.words) out << word.text << ':' << word.start << ',' << word.end << ';'; } return out.str(); };
     const std::string timing_hash = timing(lyrics);
-    if(!shared.lyrics || timing_hash != shared.lyrics->timing_hash || lyrics.id != shared.lyrics->id || lyrics.provider != shared.lyrics->provider || lyrics.timing_type != shared.lyrics->timing_type) {
+    if(!shared.lyrics || signature != shared.lyrics->signature || timing_hash != shared.lyrics->timing_hash || lyrics.id != shared.lyrics->id || lyrics.provider != shared.lyrics->provider || lyrics.timing_type != shared.lyrics->timing_type) {
         for(auto& line : lyrics.lines) { line.glyphs = build_glyph_schedule(line); std::ostringstream start,end; start << std::fixed << std::setprecision(3) << line.start; end << std::fixed << std::setprecision(3) << line.end; line.layer_times = {start.str(),end.str()}; }
         lyrics.signature = signature; lyrics.timing_hash = timing_hash; lyrics.visual_key = lyrics.id + '\x1f' + lyrics.provider + '\x1f' + lyrics.timing_type + '\x1f' + std::to_string(lyrics.lines.size()); shared.lyrics = std::make_shared<Lyrics>(std::move(lyrics)); }
     shared.status.clear();
@@ -1453,7 +1408,7 @@ void lyrics_worker(SharedRuntime& shared,ConfigStore& configs) {
         {
             std::unique_lock<std::mutex> lock(shared.mutex);
             generation = shared.track_generation; epoch = shared.request_epoch;
-            if(shared.track_key.empty() || shared.playback.transition_pending) { shared.cv.wait_for(lock,std::chrono::milliseconds(config.sync_poll_ms)); continue; }
+            if(shared.track_key.empty() || shared.playback.transition_pending || shared.playback.access_denied) { shared.cv.wait_for(lock,std::chrono::milliseconds(config.sync_poll_ms)); continue; }
         }
         auto cancelled = [&] { std::lock_guard<std::mutex> lock(shared.mutex); return shared.track_generation != generation || shared.request_epoch != epoch || shared.playback.transition_pending; };
         auto result = fetch_lyrics(config.apptoken,cancelled);
