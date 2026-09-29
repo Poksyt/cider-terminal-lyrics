@@ -268,6 +268,8 @@ struct SharedRuntime {
     Clock::time_point playback_sample_time = Clock::now();
     double clock_correction = 0.0;
     double last_raw_position = -1.0;
+    double previous_track_position = 0.0;
+    double initial_track_position = 0.0;
     std::shared_ptr<const Lyrics> lyrics;
     std::vector<std::pair<std::string,std::shared_ptr<const Lyrics>>> lyrics_cache;
     std::vector<std::string> recent_track_ids;
@@ -1305,7 +1307,7 @@ bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sam
         else { shared.pending_track_key = key; shared.pending_track_samples = 1; ++shared.request_epoch; }
         if(shared.pending_track_samples < 2) return hold();
     } else { shared.pending_track_key.clear(); shared.pending_track_samples = 0; }
-    const bool reset = !key.empty() && key == shared.track_key && fetched.state != "stopped" && previous_position > 2.0 && fetched.current < 1.5 && previous_position - fetched.current > 2.0;
+    const bool reset = !key.empty() && key == shared.track_key && shared.playback.time_coherent && fetched.state != "stopped" && previous_position > 2.0 && fetched.current < 1.5 && previous_position - fetched.current > 2.0;
     if(reset) {
         if(!shared.pending_restart) shared.pending_restart = sample;
         const double pending_seconds = std::chrono::duration<double>(sample - *shared.pending_restart).count();
@@ -1321,11 +1323,18 @@ bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sam
     const bool continuous = shared.have_playback && !track_changed && !state_changed && !reset && fetched.state == "playing" && fetched.rate == shared.playback.rate;
     const double raw_position = fetched.current;
     const bool repeated = continuous && std::abs(raw_position - shared.last_raw_position) < 0.000001;
+    if(track_changed) { fetched.time_coherent = fetched.state != "playing"; shared.previous_track_position = previous_position; shared.initial_track_position = raw_position; }
+    else if(!shared.playback.time_coherent) {
+        const bool left_old_clock = shared.initial_track_position < 1.5 || std::abs(shared.initial_track_position - shared.previous_track_position) > 1.0 || std::abs(raw_position - shared.previous_track_position) > 1.0;
+        const bool near_start = raw_position <= 0.08 || (raw_position < 1.5 && (raw_position > shared.last_raw_position + 0.03 || shared.last_raw_position - raw_position > 0.15));
+        const bool advancing = raw_position > shared.last_raw_position + 0.03 && std::abs(raw_position - previous_position) < 0.75;
+        fetched.time_coherent = fetched.state != "playing" || (left_old_clock && (near_start || advancing));
+    }
     fetched.observed_at = sample;
     const double lead = config.song_transition_seconds * 0.5 * fetched.rate;
     fetched.end_pending = continuous && !repeated && fetched.time_coherent && fetched.duration > 0.0 && std::abs(fetched.duration - shared.playback.duration) < 1.0 && raw_position >= fetched.duration - lead && raw_position <= fetched.duration + 0.1 && std::abs(raw_position - previous_position) < 1.0;
     shared.playback.transition_pending = false;
-    if(repeated) { shared.playback.duration = fetched.duration; shared.playback.observed_at = sample; shared.playback.motion_until = fetched.motion_until; shared.playback.end_pending = false; shared.playback.connection_lost = false; shared.playback.error_message.clear(); return was_pending; }
+    if(repeated) { shared.playback.duration = fetched.duration; shared.playback.observed_at = sample; shared.playback.motion_until = fetched.motion_until; shared.playback.time_coherent = fetched.time_coherent; shared.playback.end_pending = false; shared.playback.connection_lost = false; shared.playback.error_message.clear(); return was_pending; }
     shared.last_raw_position = raw_position;
     if(fetched.state == "playing" && config.sync_sample_point == "midpoint") fetched.current += std::min(0.5,(fetched.observation_rtt >= 0.0 ? fetched.observation_rtt : round_trip) * 0.5) * fetched.rate;
     const double error = previous_position - fetched.current;

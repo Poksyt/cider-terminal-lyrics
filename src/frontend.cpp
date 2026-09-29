@@ -629,6 +629,9 @@ std::array<std::string,5> block_pattern(char input) {
         case '-': return {"000","000","111","000","000"};
         case '\x01': return {"000","000","111","000","000"};
         case '\x02': return {"000","000","000","000","111"};
+        case '\x03': return {"101","000","010","111","101"};
+        case '\x04': return {"101","000","111","101","111"};
+        case '\x05': return {"010","000","010","111","101"};
         case '+': return {"000","010","111","010","000"};
         case '=': return {"000","111","000","111","000"};
         case '_': return {"000","000","000","000","111"};
@@ -698,12 +701,18 @@ std::vector<std::string> font_pattern(char input,const Config& config) {
         case '"': return {"01010","01010","01010","00000","00000","00000","00000"};
         case '\x01': return {"00000","00000","00000","11111","00000","00000","00000"};
         case '\x02': return {"00000","00000","00000","00000","00000","00000","10101"};
+        case '\x03': return {"01010","00000","01110","10001","11111","10001","10001"};
+        case '\x04': return {"01010","00000","01110","10001","10001","10001","01110"};
+        case '\x05': return {"00100","01010","00100","01110","10001","11111","10001"};
         default: { const auto punctuation_pattern = block_pattern(input); std::vector<std::string> result(7,std::string(5,'0')); for(size_t y = 0;y < punctuation_pattern.size();++y) result[y + 1].replace(1,3,punctuation_pattern[y]); return result; }
     }
 }
 char big_font_glyph_char(const std::string& text) {
     if(text.empty()) return 0;
     const uint32_t cp = utf8_codepoint(text);
+    if(cp == 0x00C4 || cp == 0x00E4 || ((cp == 'A' || cp == 'a') && text.find("\xCC\x88",1) != std::string::npos)) return '\x03';
+    if(cp == 0x00D6 || cp == 0x00F6 || ((cp == 'O' || cp == 'o') && text.find("\xCC\x88",1) != std::string::npos)) return '\x04';
+    if(cp == 0x00C5 || cp == 0x00E5 || cp == 0x212B || ((cp == 'A' || cp == 'a') && text.find("\xCC\x8A",1) != std::string::npos)) return '\x05';
     if(cp < 128) { const unsigned char c = static_cast<unsigned char>(cp); return std::isalnum(c) || std::string(" .,\'\"!?-:;/&()+*#%@\\[]{}<>|=_$^~`").find(static_cast<char>(c)) != std::string::npos ? static_cast<char>(c) : 0; }
     if(cp == 0x00A0 || cp_in(cp,0x2000,0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000) return ' ';
     if(cp == 0x00AB || cp == 0x00BB || cp == 0x201C || cp == 0x201D || cp == 0x201E || cp == 0x201F || cp == 0x2033) return '"';
@@ -1518,6 +1527,7 @@ struct SongWindowTransition {
     std::string last_status;
     std::string loading_status;
     double restore_progress = 0.0;
+    double reveal_time = 0.0;
     Config effect;
     Screen previous{1,1};
     Screen old_frame{1,1};
@@ -1528,13 +1538,20 @@ struct SongWindowTransition {
     Screen render(std::uint64_t next_generation,const Lyrics* lyrics,double t,const Playback& playback,const std::string& status,const Config& config,TermSize size,VisualState& visual,Clock::time_point now,double transport_position = -1.0) {
         const double position = transport_position >= 0.0 ? transport_position : t;
         const bool changed = initialized && generation != next_generation;
-        if(!initialized) { initialized = true; generation = next_generation; effect = config; phase = lyrics ? Phase::Visible : Phase::Loading; started = now; }
+        if(!initialized) { initialized = true; generation = next_generation; effect = config; phase = lyrics && playback.time_coherent ? Phase::Visible : Phase::Loading; started = now; }
         auto cover = [&] {
             if(phase == Phase::Restoring) { const double half = std::max(0.001,effect.song_transition_seconds * 0.5); const double progress = std::max(0.0,restore_progress - std::chrono::duration<double>(now - started).count() / half); started = now - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(progress * half)); phase = Phase::Covering; }
             if(phase == Phase::Visible || phase == Phase::Revealing) { outgoing = displayed; old_frame = previous; effect = config; started = now; phase = Phase::Covering; }
             visual.active_lane_for_line.clear(); visual.lyrics_key.clear();
         };
+        auto begin_reveal = [&] {
+            phase = Phase::Revealing; started = now;
+            const double half = selected_song_style(effect) == "none" ? 0.0 : effect.song_transition_seconds * 0.5;
+            reveal_time = position + (playback.state == "playing" ? half * playback.rate : 0.0) + (transport_position >= 0.0 ? static_cast<double>(config.sync_offset_ms) / 1000.0 : 0.0);
+            reveal_time = playback.duration > 0.0 ? std::clamp(reveal_time,0.0,playback.duration) : std::max(0.0,reveal_time);
+        };
         if(changed) { cover(); generation = next_generation; awaiting_track_change = false; end_consumed = false; loading_status.clear(); last_status.clear(); status_since = now; }
+        if(playback.transition_pending && (phase == Phase::Visible || phase == Phase::Revealing)) cover();
         const double lead = config.song_transition_seconds * 0.5 * playback.rate;
         const bool away_from_end = playback.duration <= 0.0 || position < playback.duration - std::max(2.0,lead * 2.0);
         if(phase == Phase::Visible && away_from_end && !playback.transition_pending) end_consumed = false;
@@ -1542,12 +1559,12 @@ struct SongWindowTransition {
         if(awaiting_track_change && !changed && !playback.transition_pending && (away_from_end || playback.state == "paused")) {
             awaiting_track_change = false;
             if(phase == Phase::Covering) { restore_progress = std::clamp(std::chrono::duration<double>(now - started).count() / std::max(0.001,effect.song_transition_seconds * 0.5),0.0,1.0); phase = Phase::Restoring; started = now; }
-            else if(phase == Phase::Loading) { phase = Phase::Revealing; started = now; }
+            else if(phase == Phase::Loading && lyrics && playback.time_coherent) begin_reveal();
         }
         auto remember = [&](double blend) {
             if(lyrics && (displayed_source != lyrics || displayed_generation != generation || !displayed.lyrics)) displayed.lyrics = std::make_shared<Lyrics>(*lyrics);
             if(!lyrics) displayed.lyrics.reset();
-            displayed_source = lyrics; displayed_generation = generation; displayed.time = t; displayed.status = status; displayed.visual = visual; displayed.blend = blend; displayed.effect = effect; displayed.loading_time = now; displayed.loading_status = loading_status;
+            displayed_source = lyrics; displayed_generation = generation; displayed.time = phase == Phase::Revealing ? reveal_time : t; displayed.status = status; displayed.visual = visual; displayed.blend = blend; displayed.effect = effect; displayed.loading_time = now; displayed.loading_status = loading_status;
         };
         if(phase == Phase::Visible && lyrics) { previous = compose_frame(lyrics,t,status,config,size,visual); remember(1.0); return previous; }
         if(!lyrics && (phase == Phase::Visible || phase == Phase::Revealing)) cover();
@@ -1567,11 +1584,12 @@ struct SongWindowTransition {
             phase = Phase::Loading;
         }
         if(phase == Phase::Loading) {
-            if(awaiting_track_change || playback.transition_pending || !lyrics) { previous = std::move(loading); return previous; }
-            phase = Phase::Revealing; started = now;
+            if(awaiting_track_change || playback.transition_pending || !lyrics || !playback.time_coherent) { previous = std::move(loading); return previous; }
+            begin_reveal();
         }
-        Screen current = compose_frame(lyrics,t,status,config,size,visual);
         const double progress = half > 0.0 ? std::clamp(std::chrono::duration<double>(now - started).count() / half,0.0,1.0) : 1.0;
+        if(phase == Phase::Revealing && playback.state == "paused") reveal_time = t;
+        Screen current = compose_frame(lyrics,progress < 1.0 ? reveal_time : t,status,config,size,visual);
         if(progress < 1.0) current = combine_transition_frames(loading,current,progress,effect);
         else { phase = Phase::Visible; loading_status.clear(); }
         remember(progress); previous = std::move(current);
