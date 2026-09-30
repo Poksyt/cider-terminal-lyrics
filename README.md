@@ -96,3 +96,4 @@ If lyrics consistently appear early or late, adjust `sync_offset_ms`. Positive v
 | `--init-config` | Create the default config |
 | `--probe` | Check Cider connectivity and permissions |
 | `--terminal-size` | Print the detected terminal size |
+
