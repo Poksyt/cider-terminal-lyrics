@@ -6,12 +6,13 @@ A lightweight terminal lyrics viewer for [Cider](https://cider.sh/) with smooth,
 
 - Synchronized letter-by-letter lyrics
 - Large `3x5` and `5x7` terminal fonts
+- Big-font punctuation and distinct Ä, Ö, and Å glyphs
 - Layered duet and background vocals
 - Customizable lyric and song-transition animations
 - Automatic scaling when the terminal is resized
 - Pause indicator and smooth track switching
 - Live configuration reload
-- Windows, Linux, and NOT TESTED(macOS) support
+- Windows, Linux, and macOS support
 
 ## Requirements
 

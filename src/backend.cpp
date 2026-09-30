@@ -77,7 +77,7 @@ X(int,context_edge_margin,1,0,12,"","",false) \
 X(int,context_focus_gap,1,0,8,"","",false) \
 X(double,context_alpha,0.46,0.05,1.0,"","",false) \
 X(std::string,context_layout,"packed",0,0,"","packed|spread",false) \
-X(bool,context_spread,false,0,0,"","",false) \
+X(bool,context_spread,false,0,0,"Compatibility alias for context_layout when context_layout is absent","",false) \
 X(double,focus_dim_alpha,0.34,0.02,0.95,"","",false) \
 X(double,layer_alpha,0.66,0.05,0.95,"","",false) \
 X(double,concurrent_alpha,0.90,0.10,1.0,"","",false) \
@@ -101,7 +101,7 @@ X(bool,synchronized_output,true,0,0,"","",false) \
 X(int,color_steps,24,8,64,"","",false) \
 X(int,resize_poll_ms,250,100,2000,"Viewport polling interval in milliseconds","",false) \
 X(int,config_reload_ms,250,50,5000,"","",false) \
-X(int,text_scale,1,1,3,"","",false) \
+X(int,text_scale,1,1,3,"Compatibility alias for big_font_scale when big_font_scale is absent","",false) \
 X(bool,show_previous,true,0,0,"","",false) \
 X(bool,show_next,true,0,0,"","",false) \
 X(int,line_spacing,1,1,6,"","",false) \
@@ -129,11 +129,11 @@ X(int,vertical_slide_source_gap,1,0,8,"","",false) \
 X(int,sync_poll_ms,50,30,1000,"","",false) \
 X(int,sync_deadzone_ms,2,0,80,"","",false) \
 X(int,sync_seek_threshold_ms,220,100,2000,"","",false) \
-X(int,sync_max_rtt_ms,120,10,1000,"","",false) \
+X(int,sync_max_rtt_ms,120,10,1000,"Maximum round-trip time used for midpoint compensation","",false) \
 X(double,sync_correction,1.0,0.10,1.0,"","",false) \
 X(std::string,sync_sample_point,"response",0,0,"","response|midpoint",false) \
 X(bool,sync_resync_on_state_change,true,0,0,"","",false) \
-X(int,playback_poll_ms,700,200,5000,"","",false) \
+X(int,playback_poll_ms,700,200,5000,"Maximum steady playback polling interval in milliseconds","",false) \
 X(int,lyrics_poll_ms,1200,700,10000,"","",false) \
 X(int,sync_offset_ms,0,-3000,3000,"Positive values show lyrics earlier, in milliseconds","",false) \
 X(int,track_change_poll_ms,70,30,500,"","",false) \
@@ -161,7 +161,7 @@ X(int,transition_b,110,0,255,"","",false) \
 X(int,status_r,185,0,255,"","",false) \
 X(int,status_g,185,0,255,"","",false) \
 X(int,status_b,185,0,255,"","",false) \
-X(int,primary_r,255,0,255,"","",false) \
+X(int,primary_r,255,0,255,"Compatibility aliases: primary RGB supplies missing focus RGB; secondary RGB supplies missing context RGB","",false) \
 X(int,primary_g,255,0,255,"","",false) \
 X(int,primary_b,255,0,255,"","",false) \
 X(int,secondary_r,150,0,255,"","",false) \
@@ -432,6 +432,8 @@ bool save_config(const Config& c,const std::filesystem::path& path,bool token_on
     if(exists && !token_only) return true;
     std::string content;
     if(exists) {
+        const auto size = std::filesystem::file_size(path,ec);
+        if(ec || size > 1024 * 1024) return false;
         std::ifstream input(path,std::ios::binary);
         if(!input) return false;
         std::string original((std::istreambuf_iterator<char>(input)),{});
@@ -441,9 +443,10 @@ bool save_config(const Config& c,const std::filesystem::path& path,bool token_on
         while(position < original.size()) {
             const size_t end = original.find('\n',position),count = end == std::string::npos ? original.size() - position : end - position + 1;
             const std::string line = original.substr(position,count); const size_t eq = line.find('=');
-            if(eq != std::string::npos && lower_ascii(trim(line.substr(0,eq))) == "apptoken") {
+            const size_t prefix = position == 0 && line.compare(0,3,"\xEF\xBB\xBF") == 0 ? 3 : 0;
+            if(eq != std::string::npos && eq >= prefix && lower_ascii(trim(line.substr(prefix,eq - prefix))) == "apptoken") {
                 if(found || trim(line.substr(eq + 1)) != expected_token) return false;
-                content += "apptoken=" + c.apptoken + (line.find("\r\n") != std::string::npos ? "\r\n" : "\n"); found = true;
+                content += line.substr(0,prefix) + "apptoken=" + c.apptoken + (line.find("\r\n") != std::string::npos ? "\r\n" : "\n"); found = true;
             } else content += line;
             position += count;
         }
@@ -485,6 +488,12 @@ thread_local std::vector<ConfigDiagnostic> g_config_diagnostics;
 Config load_config(const std::filesystem::path& path,bool create_if_missing,const Config* fallback) {
     g_config_diagnostics.clear();
     Config c = fallback ? *fallback : Config{};
+    std::error_code size_error;
+    const bool exists = std::filesystem::exists(path,size_error);
+    if(size_error || (exists && (!std::filesystem::is_regular_file(path,size_error) || std::filesystem::file_size(path,size_error) > 1024 * 1024)) || size_error) {
+        g_config_diagnostics.push_back({0,{}, {},"Configuration must be a readable regular file of at most 1 MiB"});
+        std::cerr << terminal_text(path.string()) << ": " << g_config_diagnostics.back().reason << '\n'; return c;
+    }
     std::ifstream f(path,std::ios::binary);
     if(!f) {
         if(create_if_missing && !std::filesystem::exists(path) && save_config(c,path)) return c;
@@ -498,6 +507,7 @@ Config load_config(const std::filesystem::path& path,bool create_if_missing,cons
     while(std::getline(f,line)) {
         ++line_number;
         if(line.size() > 16384 || line_number > 4096) { g_config_diagnostics.push_back({line_number,{}, {},"Configuration exceeds size limits"}); break; }
+        if(line_number == 1 && line.compare(0,3,"\xEF\xBB\xBF") == 0) line.erase(0,3);
         line = trim(line);
         if(line.empty() || line[0] == '#' || line[0] == ';') continue;
         const size_t eq = line.find('=');
@@ -524,6 +534,14 @@ Config load_config(const std::filesystem::path& path,bool create_if_missing,cons
         } catch(const std::exception& error) { g_config_diagnostics.push_back({line_number,key,key == "apptoken" ? "<redacted>" : terminal_text(value),error.what()}); }
     }
     if(f.bad()) g_config_diagnostics.push_back({line_number,{}, {},"Configuration read failed"});
+    if(seen.count("context_spread") && !seen.count("context_layout")) c.context_layout = c.context_spread ? "spread" : "packed";
+    if(seen.count("text_scale") && !seen.count("big_font_scale")) c.big_font_scale = c.text_scale;
+    if(seen.count("primary_r") && !seen.count("focus_r")) c.focus_r = c.primary_r;
+    if(seen.count("primary_g") && !seen.count("focus_g")) c.focus_g = c.primary_g;
+    if(seen.count("primary_b") && !seen.count("focus_b")) c.focus_b = c.primary_b;
+    if(seen.count("secondary_r") && !seen.count("context_r")) c.context_r = c.secondary_r;
+    if(seen.count("secondary_g") && !seen.count("context_g")) c.context_g = c.secondary_g;
+    if(seen.count("secondary_b") && !seen.count("context_b")) c.context_b = c.secondary_b;
     for(const auto& error : g_config_diagnostics) std::cerr << path.string() << ':' << error.line << ": " << error.key << " " << error.value << ": " << error.reason << '\n';
     return g_config_diagnostics.empty() ? c : fallback ? *fallback : Config{};
 }
@@ -595,7 +613,7 @@ private:
     const std::string& s_;
     size_t i_ = 0;
     unsigned depth_ = 0;
-    void skip_ws() { while(i_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[i_]))) ++i_; }
+    void skip_ws() { while(i_ < s_.size() && (s_[i_] == ' ' || s_[i_] == '\t' || s_[i_] == '\r' || s_[i_] == '\n')) ++i_; }
     bool consume(char c) { skip_ws(); if(i_ < s_.size() && s_[i_] == c) { ++i_; return true; } return false; }
     char peek() { skip_ws(); return i_ < s_.size() ? s_[i_] : '\0'; }
     Json parse_value() {
@@ -857,7 +875,7 @@ bool connect_with_timeout(socket_t sock,const sockaddr* address,socket_length_t 
                 if(error) errno = error;
 #endif
                 break; }
-            if(ready < 0) break;
+            if(ready < 0) { if(socket_retryable()) continue; break; }
         }
     }
     return connected;
@@ -892,6 +910,9 @@ std::optional<HttpResponse> http_request(const std::string& method,const std::st
         if(!g_running || (cancelled && cancelled()) || Clock::now() >= deadline) break;
         socket_t candidate = socket(address.family,SOCK_STREAM,IPPROTO_TCP);
         if(candidate == kInvalidSocket) continue;
+#ifdef SO_NOSIGPIPE
+        const int no_sigpipe = 1; setsockopt(candidate,SOL_SOCKET,SO_NOSIGPIPE,&no_sigpipe,sizeof(no_sigpipe));
+#endif
 #ifdef _WIN32
         DWORD timeout = static_cast<DWORD>(timeout_ms);
         setsockopt(candidate,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<const char*>(&timeout),sizeof(timeout));
@@ -958,9 +979,7 @@ std::optional<HttpResponse> http_request(const std::string& method,const std::st
         const int ready = wait_socket(sock,false,static_cast<int>(std::min<std::int64_t>(50,remaining)));
         if(ready == 0) continue;
         if(ready < 0) {
-#ifndef _WIN32
-            if(errno == EINTR) continue;
-#endif
+            if(socket_retryable()) continue;
             g_http_error = last_socket_error_text(); close_socket(sock); return std::nullopt;
         }
 #ifdef _WIN32
@@ -1278,7 +1297,7 @@ double playback_position(const Playback& playback,Clock::time_point sample,Clock
     if(coasting) elapsed = std::min(elapsed,std::max(0.0,std::chrono::duration<double>(playback.motion_until - sample).count()));
     double position = playback.current;
     if(playback.state == "playing" || coasting) {
-        const double decay = std::max(0.08 / config.sync_correction,std::abs(correction) / std::max(0.05,playback.rate * 0.5));
+        const double decay = std::max(0.08 / config.sync_correction,std::abs(correction) / std::max(0.000001,playback.rate * 0.5));
         position += elapsed * playback.rate + correction * std::exp(-elapsed / decay);
     }
     return playback.duration > 0.0 ? std::clamp(position,0.0,playback.duration) : std::max(0.0,position);
@@ -1320,7 +1339,7 @@ bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sam
     fetched.motion_until = fetched.state == "playing" ? sample + std::chrono::milliseconds(350) : !track_changed && fetched.state != "paused" ? shared.playback.motion_until : Clock::time_point{};
     if(!track_changed && fetched.state != "playing" && fetched.state != "paused" && fetched.motion_until != Clock::time_point{} && shared.playback.duration > previous_position) { fetched.current = previous_position; fetched.duration = shared.playback.duration; fetched.rate = shared.playback.rate; }
     if(!track_changed && fetched.state == "stopped" && fetched.current < 1.5 && previous_position > 2.0) fetched.current = previous_position;
-    const bool continuous = shared.have_playback && !track_changed && !state_changed && !reset && fetched.state == "playing" && fetched.rate == shared.playback.rate;
+    const bool continuous = shared.have_playback && !shared.playback.connection_lost && !track_changed && !state_changed && !reset && fetched.state == "playing" && fetched.rate == shared.playback.rate;
     const double raw_position = fetched.current;
     const bool repeated = continuous && std::abs(raw_position - shared.last_raw_position) < 0.000001;
     if(track_changed) { fetched.time_coherent = fetched.state != "playing"; shared.previous_track_position = previous_position; shared.initial_track_position = raw_position; }
@@ -1328,7 +1347,8 @@ bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sam
         const bool left_old_clock = shared.initial_track_position < 1.5 || std::abs(shared.initial_track_position - shared.previous_track_position) > 1.0 || std::abs(raw_position - shared.previous_track_position) > 1.0;
         const bool near_start = raw_position <= 0.08 || (raw_position < 1.5 && (raw_position > shared.last_raw_position + 0.03 || shared.last_raw_position - raw_position > 0.15));
         const bool advancing = raw_position > shared.last_raw_position + 0.03 && std::abs(raw_position - previous_position) < 0.75;
-        fetched.time_coherent = fetched.state != "playing" || (left_old_clock && (near_start || advancing));
+        const bool stable_sample = repeated && std::chrono::duration<double>(sample - shared.last_track_change).count() >= 0.15;
+        fetched.time_coherent = fetched.state != "playing" || (left_old_clock && (near_start || advancing || stable_sample));
     }
     fetched.observed_at = sample;
     const double lead = config.song_transition_seconds * 0.5 * fetched.rate;
@@ -1336,10 +1356,10 @@ bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sam
     shared.playback.transition_pending = false;
     if(repeated) { shared.playback.duration = fetched.duration; shared.playback.observed_at = sample; shared.playback.motion_until = fetched.motion_until; shared.playback.time_coherent = fetched.time_coherent; shared.playback.end_pending = false; shared.playback.connection_lost = false; shared.playback.error_message.clear(); return was_pending; }
     shared.last_raw_position = raw_position;
-    if(fetched.state == "playing" && config.sync_sample_point == "midpoint") fetched.current += std::min(0.5,(fetched.observation_rtt >= 0.0 ? fetched.observation_rtt : round_trip) * 0.5) * fetched.rate;
+    if(fetched.state == "playing" && config.sync_sample_point == "midpoint") fetched.current += std::clamp(fetched.observation_rtt >= 0.0 ? fetched.observation_rtt : round_trip,0.0,static_cast<double>(config.sync_max_rtt_ms) / 1000.0) * 0.5 * fetched.rate;
     const double error = previous_position - fetched.current;
     shared.clock_correction = 0.0;
-    if(!track_changed && state_changed && !reset && std::abs(error) * 1000.0 < config.sync_seek_threshold_ms) fetched.current = previous_position;
+    if(!track_changed && state_changed && !reset && !config.sync_resync_on_state_change && std::abs(error) * 1000.0 < config.sync_seek_threshold_ms) fetched.current = previous_position;
     if(continuous && std::abs(error) * 1000.0 < config.sync_seek_threshold_ms) {
         if(std::abs(error) * 1000.0 <= config.sync_deadzone_ms) fetched.current = previous_position;
         else shared.clock_correction = error;
@@ -1370,19 +1390,20 @@ void playback_worker(SharedRuntime& shared,ConfigStore& configs) {
         auto fetched = fetch_playback(config.apptoken);
         const auto end = Clock::now();
         bool notify = false;
-        const Config current_config = configs.snapshot();
         Clock::time_point last_change;
         {
             std::lock_guard<std::mutex> lock(shared.mutex);
-            if(fetched && config.apptoken == current_config.apptoken && config.api_host == current_config.api_host && config.api_port == current_config.api_port) notify = apply_playback(shared,*fetched,fetched->observed_at,std::chrono::duration<double>(end - start).count(),config);
-            if(!fetched) { if(!shared.playback.connection_lost) { shared.playback.current = playback_position(shared.playback,shared.playback_sample_time,end,shared.clock_correction,config); shared.playback_sample_time = end; shared.clock_correction = 0.0; } if(fetched.failure == PlaybackFailure::Unauthorized && shared.lyrics) { shared.lyrics.reset(); ++shared.track_generation; ++shared.request_epoch; }
+            const Config current_config = configs.snapshot();
+            const bool current_endpoint = config.apptoken == current_config.apptoken && config.api_host == current_config.api_host && config.api_port == current_config.api_port;
+            if(current_endpoint && fetched) notify = apply_playback(shared,*fetched,fetched->observed_at,std::chrono::duration<double>(end - start).count(),config);
+            if(current_endpoint && !fetched) { if(!shared.playback.connection_lost) { shared.playback.current = playback_position(shared.playback,shared.playback_sample_time,end,shared.clock_correction,config); shared.playback_sample_time = end; shared.clock_correction = 0.0; } if(fetched.failure == PlaybackFailure::Unauthorized && shared.lyrics) { shared.lyrics.reset(); ++shared.track_generation; ++shared.request_epoch; }
                 shared.playback.connection_lost = true; shared.playback.access_denied = fetched.failure == PlaybackFailure::Unauthorized; shared.playback.error_message = terminal_text(fetched.message); shared.playback.end_pending = false; if(!shared.have_playback || fetched.failure == PlaybackFailure::Unauthorized) shared.status = terminal_text(fetched.message); }
             last_change = shared.last_track_change;
         }
         if(notify) shared.cv.notify_all();
         const bool fast = std::chrono::duration<double>(end - last_change).count() < config.track_change_sync_seconds;
         failures = fetched ? 0 : std::min(5u,failures + 1);
-        const int interval = failures ? std::min(5000,200 * (1 << (failures - 1))) + static_cast<int>(Clock::now().time_since_epoch().count() % 37) : fast ? std::min(config.track_change_poll_ms,config.sync_poll_ms) : std::max(config.sync_poll_ms,fetched->state == "paused" ? 300 : 150);
+        const int interval = failures ? std::min(5000,200 * (1 << (failures - 1))) + static_cast<int>(Clock::now().time_since_epoch().count() % 37) : fast ? std::min(config.track_change_poll_ms,config.sync_poll_ms) : std::min(config.playback_poll_ms,std::max(config.sync_poll_ms,fetched->state == "paused" ? 300 : 150));
         std::unique_lock<std::mutex> wait_lock(shared.mutex);
         shared.cv.wait_until(wait_lock,start + std::chrono::milliseconds(interval),[&] { const auto current = configs.snapshot(); return !g_running || current.api_host != config.api_host || current.api_port != config.api_port || current.apptoken != config.apptoken; });
     }
@@ -1428,7 +1449,8 @@ void lyrics_worker(SharedRuntime& shared,ConfigStore& configs) {
         bool no_lyrics = false;
         {
             std::lock_guard<std::mutex> lock(shared.mutex);
-            if(generation != shared.track_generation || epoch != shared.request_epoch || shared.playback.transition_pending) continue;
+            const Config current = configs.snapshot();
+            if(generation != shared.track_generation || epoch != shared.request_epoch || shared.playback.transition_pending || current.api_host != config.api_host || current.api_port != config.api_port || current.apptoken != config.apptoken) continue;
             settling = std::chrono::duration<double>(Clock::now() - shared.last_track_change).count() < config.track_change_sync_seconds;
             if(result.status == LyricsStatus::Ok && result.lyrics) {
                 const bool empty = std::none_of(result.lyrics->lines.begin(),result.lyrics->lines.end(),[](const LyricLine& line){return !line.empty && !trim(line.text).empty();});
