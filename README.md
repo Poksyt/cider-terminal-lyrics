@@ -4,6 +4,10 @@ A lightweight terminal lyrics viewer for [Cider](https://cider.sh/) with smooth,
 
 ## Features
 
+- Modern framed look (track info, progress bar, key hints) or the classic full-screen look
+- Three views: scrolling list, big-letter focus, and compact
+- Keyboard controls for Cider playback, plus an in-app settings menu that saves to the config
+- Color themes and a karaoke glow on the letters being sung
 - Synchronized letter-by-letter lyrics
 - Large `3x5` and `5x7` terminal fonts
 - Big-font punctuation and distinct Ä, Ö, and Å glyphs
@@ -19,6 +23,18 @@ A lightweight terminal lyrics viewer for [Cider](https://cider.sh/) with smooth,
 - Cider running on the same computer
 - CMake 3.16 or newer
 - A C++17 compiler
+
+### Cover art and visualizer
+
+The modern look shows the album cover and an audio visualizer in the sidebar.
+
+| | Cover art | Visualizer |
+|---|---|---|
+| Windows Terminal | Full image (sixel) | Cider's own audio (Windows 10 2004+) |
+| kitty, WezTerm, Ghostty | Full image (kitty graphics protocol, needs `curl` on Linux/macOS) | Linux: PulseAudio/PipeWire monitor via `parec` |
+| Other terminals | Windows: half-block pixels; elsewhere none | Windows: as above; elsewhere a decorative pattern |
+
+Override with `album_art=auto|kitty|sixel|blocks|off` and `visualizer_source=cider|system`. On Linux the visualizer hears all system audio, not only Cider.
 
 ## Build
 
@@ -54,6 +70,25 @@ cmake --build build --parallel
 4. Play a song with lyrics.
 
 The application communicates with Cider through its local API. Plain HTTP connections are restricted to loopback addresses for token safety.
+
+## Keys
+
+| Key | Action |
+|---|---|
+| `Space` | Play / pause |
+| `←` `→` | Seek (`seek_seconds`, default 5 s) |
+| `n` `p` | Next / previous track |
+| `s` `r` | Toggle shuffle / repeat |
+| `↑` `↓` `PgUp` `PgDn` | Scroll the lyric list |
+| `[` `]` | Show lyrics 50 ms later / earlier |
+| `v` | Next view: list, focus, compact |
+| `f` | Modern / classic look |
+| `t` | Next color theme |
+| `o` | Settings menu (`↑↓` select, `←→` change, `d` default, `Esc` save and close) |
+| `?` | Show all keys |
+| `q` | Quit |
+
+Changes made with keys or in the settings menu are written back to the config file. Only the changed lines are touched, so your comments stay.
 
 ## Configuration
 

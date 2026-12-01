@@ -5,6 +5,22 @@
 #endif
 #include <cstdio>
 #include <cassert>
+#include <future>
+#include <complex>
+#ifdef _WIN32
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <audioclientactivationparams.h>
+#include <tlhelp32.h>
+#include <wincodec.h>
+#include <winhttp.h>
+#include <wrl/client.h>
+#include <wrl/implements.h>
+#else
+#include <termios.h>
+#include <sys/wait.h>
+#include <csignal>
+#endif
 namespace cider {
 bool g_basic_ansi = false;
 struct TermSize {
@@ -152,13 +168,14 @@ int text_cell_width(const std::string& s) {
 }
 std::string utf8_clip_cells(const std::string& s,int max_cells) {
     if(max_cells <= 0) return {};
+    if(text_cell_width(s) <= max_cells) return s;
     std::string out;
     int used = 0;
     auto units = utf8_units(s);
     for(size_t i = 0; i < units.size(); ++i) {
         int w = std::max(0,unicode_cell_width(units[i]));
-        if(used + w > max_cells) {
-            if(max_cells >= 1 && used < max_cells) out += "…";
+        if(used + w > max_cells - 1) { // keep one cell for the ellipsis
+            out += "…";
             break;
         }
         out += units[i];
@@ -186,7 +203,9 @@ double transition_ease(double x,const std::string& mode) {
 struct CellStyle {
     int r = 0,g = 0,b = 0;
     bool bold = false;
-    bool operator==(const CellStyle& o) const { return r == o.r && g == o.g && b == o.b && bold == o.bold; }
+    bool has_bg = false;
+    int br = 0,bg = 0,bb = 0;
+    bool operator==(const CellStyle& o) const { return r == o.r && g == o.g && b == o.b && bold == o.bold && has_bg == o.has_bg && (!has_bg || (br == o.br && bg == o.bg && bb == o.bb)); }
     bool operator!=(const CellStyle& o) const { return !(*this == o); }
 };
 struct Cell {
@@ -222,7 +241,33 @@ CellStyle style_for_alpha(double alpha,ColorRole role,const Config& config) {
     s.r = static_cast<int>(std::lround(rgb[0] * alpha + (config.use_terminal_background ? 0 : config.background_r) * (1.0 - alpha)));
     s.g = static_cast<int>(std::lround(rgb[1] * alpha + (config.use_terminal_background ? 0 : config.background_g) * (1.0 - alpha)));
     s.b = static_cast<int>(std::lround(rgb[2] * alpha + (config.use_terminal_background ? 0 : config.background_b) * (1.0 - alpha)));
-    s.bold = config.bold_text && (role == ColorRole::Focus || role == ColorRole::Concurrent) && alpha > 0.72;
+    // Low threshold: switching weight mid-fade made the letter being sung visibly pop.
+    s.bold = config.bold_text && (role == ColorRole::Focus || role == ColorRole::Concurrent) && alpha > 0.2;
+    return s;
+}
+using Rgb = std::array<int,3>;
+Rgb mix_rgb(const Rgb& a,const Rgb& b,double t) {
+    Rgb out;
+    for(size_t i = 0;i < 3;++i) out[i] = static_cast<int>(std::lround(a[i] + (b[i] - a[i]) * std::clamp(t,0.0,1.0)));
+    return out;
+}
+Rgb accent_rgb(const Config& c) { return {c.accent_r,c.accent_g,c.accent_b}; }
+Rgb base_rgb(const Config& c) { return c.use_terminal_background ? Rgb{0,0,0} : Rgb{c.background_r,c.background_g,c.background_b}; }
+CellStyle rgb_style(const Rgb& fg,bool bold = false) { CellStyle s; s.r = fg[0]; s.g = fg[1]; s.b = fg[2]; s.bold = bold; return s; }
+CellStyle with_bg(CellStyle s,const Rgb& bg) { s.has_bg = true; s.br = bg[0]; s.bg = bg[1]; s.bb = bg[2]; return s; }
+// Tints a letter toward the accent while it is being sung, keeping its current brightness.
+double karaoke_amount(const LyricLine& line,const TimedGlyph& glyph,double t,const Config& config) {
+    if(config.karaoke_glow <= 0.0 || !config.letter_by_letter || line.glyphs_are_uniform) return 0.0;
+    const double since = t - glyph.onset,hold = std::max(0.08,glyph.duration);
+    if(since < 0.0) return 0.0;
+    return config.karaoke_glow * smootherstep(since / 0.10) * (1.0 - smootherstep((since - hold) / config.karaoke_glow_fade_seconds));
+}
+CellStyle glow_style(CellStyle s,double amount,const Config& config) {
+    if(amount <= 0.004) return s;
+    const double level = std::max({s.r,s.g,s.b}) / 255.0;
+    const Rgb glow = mix_rgb(accent_rgb(config),{255,255,255},0.35);
+    const Rgb out = mix_rgb({s.r,s.g,s.b},{static_cast<int>(glow[0] * level),static_cast<int>(glow[1] * level),static_cast<int>(glow[2] * level)},amount);
+    s.r = out[0]; s.g = out[1]; s.b = out[2];
     return s;
 }
 class Screen {
@@ -279,6 +324,7 @@ private:
 };
 std::string ansi_style(const CellStyle& s,bool use_terminal_background,int bg_r,int bg_g,int bg_b) {
     char buffer[48];
+    if(s.has_bg) { use_terminal_background = false; bg_r = s.br; bg_g = s.bg; bg_b = s.bb; }
     if(g_basic_ansi) { const int bright = std::max({s.r,s.g,s.b}) >= 160 ? 60 : 0; const int fg = (s.r >= 96 ? 1 : 0) | (s.g >= 96 ? 2 : 0) | (s.b >= 96 ? 4 : 0); const int bg = (bg_r >= 96 ? 1 : 0) | (bg_g >= 96 ? 2 : 0) | (bg_b >= 96 ? 4 : 0); std::snprintf(buffer,sizeof(buffer),"\x1b[%d;%d;%dm",s.bold ? 1 : 22,30 + bright + fg,use_terminal_background ? 49 : 40 + bg); return buffer; }
     if(use_terminal_background) std::snprintf(buffer,sizeof(buffer),"\x1b[%d;38;2;%d;%d;%d;49m",s.bold ? 1 : 22,s.r,s.g,s.b);
     else std::snprintf(buffer,sizeof(buffer),"\x1b[%d;38;2;%d;%d;%d;48;2;%d;%d;%dm",s.bold ? 1 : 22,s.r,s.g,s.b,bg_r,bg_g,bg_b);
@@ -307,7 +353,7 @@ Screen animate_window_frame(const Screen& source,double progress,bool incoming,c
     if((incoming && p <= 0.0) || (!incoming && p >= 1.0)) return result;
     for(int row = 1;row <= source.rows();++row) for(int col = 1;col <= source.cols();++col) {
         const Cell& cell = source.at(row,col);
-        if(cell.glyph.empty() || cell.glyph == " " || cell.continuation) continue;
+        if(cell.glyph.empty() || (cell.glyph == " " && !cell.style.has_bg) || cell.continuation) continue;
         const double nx = (col - 0.5) / source.cols(),ny = (row - 0.5) / source.rows();
         double coverage = p;
         if(style == "explode" || style == "grow" || style == "ripple" || style == "curtain") {
@@ -330,6 +376,11 @@ Screen animate_window_frame(const Screen& source,double progress,bool incoming,c
         shaded.g = static_cast<int>(std::lround(shaded.g * strength + (config.use_terminal_background ? 0 : config.background_g) * (1.0 - strength)));
         shaded.b = static_cast<int>(std::lround(shaded.b * strength + (config.use_terminal_background ? 0 : config.background_b) * (1.0 - strength)));
         shaded.bold = shaded.bold && strength > 0.72;
+        if(shaded.has_bg) {
+            shaded.br = static_cast<int>(std::lround(shaded.br * strength + config.background_r * (config.use_terminal_background ? 0 : 1) * (1.0 - strength)));
+            shaded.bg = static_cast<int>(std::lround(shaded.bg * strength + config.background_g * (config.use_terminal_background ? 0 : 1) * (1.0 - strength)));
+            shaded.bb = static_cast<int>(std::lround(shaded.bb * strength + config.background_b * (config.use_terminal_background ? 0 : 1) * (1.0 - strength)));
+        }
         result.put(row,col,cell.glyph,shaded);
     }
     return result;
@@ -347,6 +398,12 @@ public:
         if(background_changed) have_previous_ = false;
     }
     void invalidate() { have_previous_ = false; }
+    // True when presenting `current` will redraw any cell in the block (so an image over it gets erased).
+    bool changed_in(const Screen& current,int top,int left,int rows,int cols) const {
+        if(!have_previous_ || current.cols() != previous_.cols() || current.rows() != previous_.rows()) return true;
+        for(int y = std::max(1,top);y < std::min(current.rows() + 1,top + rows);++y) for(int x = std::max(1,left);x < std::min(current.cols() + 1,left + cols);++x) if(current.at(y,x) != previous_.at(y,x)) return true;
+        return false;
+    }
     void present(Screen current) {
         const bool resized = !have_previous_ || current.cols() != previous_.cols() || current.rows() != previous_.rows();
         if(resized) previous_ = Screen(current.cols(),current.rows());
@@ -391,7 +448,7 @@ public:
                 while(c <= end) {
                     const Cell& cell = current.at(row,c);
                     if(cell.continuation) { ++c; continue; }
-                    if(cell.glyph == " ") {
+                    if(cell.glyph == " " && !cell.style.has_bg) {
                         if(!blank_mode) {
                             payload += ansi_blank_style(use_terminal_background_,background_r_,background_g_,background_b_);
                             blank_mode = true;
@@ -433,12 +490,17 @@ private:
     bool have_previous_ = false;
     Screen previous_{1,1};
 };
-void draw_centered_row(Screen& screen,int row,const std::string& text,double alpha,ColorRole role,const Config& config) {
+int draw_text(Screen& screen,int row,int col,const std::string& text,const CellStyle& style,int max_cells) {
+    for(const auto& unit : utf8_units(utf8_clip_cells(text,max_cells))) col += screen.put(row,col,unit,style);
+    return col;
+}
+// left > 0 draws from that column instead of centering.
+void draw_centered_row(Screen& screen,int row,const std::string& text,double alpha,ColorRole role,const Config& config,int left = 0) {
     if(row < 1 || row > screen.rows() || alpha < 0.008 || text.empty()) return;
-    const int usable = std::max(1,screen.cols() - config.horizontal_padding * 2);
+    const int usable = std::max(1,screen.cols() - config.horizontal_padding * 2 - std::max(0,left - config.horizontal_padding - 1));
     std::string clipped = utf8_clip_cells(text,usable);
     int width = text_cell_width(clipped);
-    int col = std::max(1,(screen.cols() - width) / 2 + 1);
+    int col = left > 0 ? left : std::max(1,(screen.cols() - width) / 2 + 1);
     const CellStyle style = style_for_alpha(alpha,role,config);
     for(const auto& unit : utf8_units(clipped)) {
         int w = unicode_cell_width(unit);
@@ -494,12 +556,12 @@ double glyph_focus_alpha(const LyricLine& line,const TimedGlyph& glyph,double t,
 }
 double line_transition_progress(const LyricLine& line,double t,const Config& config);
 double line_animation_seconds(const LyricLine& line,const Config& config) { return line.end > line.start ? std::max(0.01,std::min(config.line_transition_seconds,(line.end - line.start) * 0.5)) : config.line_transition_seconds; }
-void draw_progressive_normal_row(Screen& screen,int row,const LyricLine& line,double t,double base_alpha,double high_alpha,ColorRole role,const Config& config) {
+void draw_progressive_normal_row(Screen& screen,int row,const LyricLine& line,double t,double base_alpha,double high_alpha,ColorRole role,const Config& config,int left = 0) {
     if(row < 1 || row > screen.rows() || line.text.empty()) return;
     assert(!line.glyphs.empty());
     const auto& schedule = line.glyphs;
     if(schedule.empty()) {
-        draw_centered_row(screen,row,line.text,high_alpha,role,config);
+        draw_centered_row(screen,row,line.text,high_alpha,role,config,left);
         return;
     }
     const double tr = line_transition_progress(line,t,config);
@@ -510,7 +572,7 @@ void draw_progressive_normal_row(Screen& screen,int row,const LyricLine& line,do
     else if(config.line_transition_style == "slide_down") row_shift = -(config.line_transition_rows + 2) * remaining;
     else if(config.line_transition_style == "slide_left") col_shift = (config.line_transition_columns + 6) * remaining;
     else if(config.line_transition_style == "slide_right") col_shift = -(config.line_transition_columns + 6) * remaining;
-    const int usable = std::max(1,screen.cols() - config.horizontal_padding * 2);
+    const int usable = std::max(1,screen.cols() - config.horizontal_padding * 2 - std::max(0,left - config.horizontal_padding - 1));
     int width = 0;
     size_t visible_count = 0;
     for(const auto& g : schedule) {
@@ -519,7 +581,7 @@ void draw_progressive_normal_row(Screen& screen,int row,const LyricLine& line,do
         width += w;
         ++visible_count;
     }
-    const int final_start_col = std::max(1,(screen.cols() - width) / 2 + 1);
+    const int final_start_col = left > 0 ? left : std::max(1,(screen.cols() - width) / 2 + 1);
     int final_col = final_start_col;
     for(size_t gi = 0; gi < visible_count; ++gi) {
         const auto& g = schedule[gi];
@@ -547,6 +609,7 @@ void draw_progressive_normal_row(Screen& screen,int row,const LyricLine& line,do
             }
         }
         if(reveal_alpha > 0.008 && g.text != " ") {
+            const double glow = role == ColorRole::Focus ? karaoke_amount(line,g,t,config) : 0.0;
             const double explosion = ts == "explode" ? std::sin(tr * 3.141592653589793) * (1.0 - tr) : 0.0;
             const double spread = ts == "explode" ? tr : 1.0;
             const double angle = static_cast<double>(gi + 1) * 2.399963229728653;
@@ -556,7 +619,7 @@ void draw_progressive_normal_row(Screen& screen,int row,const LyricLine& line,do
             if(!sliding || !config.transition_motion_blur) {
                 const int rr = static_cast<int>(std::lround(ty));
                 const int cc = static_cast<int>(std::lround(tx));
-                if(rr >= 1 && rr <= screen.rows() && cc >= 1 && cc <= screen.cols()) screen.put(rr,cc,g.text,style_for_alpha(a * reveal_alpha,role,config));
+                if(rr >= 1 && rr <= screen.rows() && cc >= 1 && cc <= screen.cols()) screen.put(rr,cc,g.text,glow_style(style_for_alpha(a * reveal_alpha,role,config),glow,config));
             } else {
                 const int x0 = static_cast<int>(std::floor(tx));
                 const int y0 = static_cast<int>(std::floor(ty));
@@ -572,7 +635,7 @@ void draw_progressive_normal_row(Screen& screen,int row,const LyricLine& line,do
                     if(tap.dx == primary_dx && tap.dy == primary_dy) factor += 1.0 - blur;
                     const double weighted = a * reveal_alpha * std::clamp(factor,0.0,1.0);
                     const int rr = y0 + tap.dy,cc = x0 + tap.dx;
-                    if(rr >= 1 && rr <= screen.rows() && cc >= 1 && cc <= screen.cols()) screen.put_brighter(rr,cc,g.text,style_for_alpha(weighted,role,config));
+                    if(rr >= 1 && rr <= screen.rows() && cc >= 1 && cc <= screen.cols()) screen.put_brighter(rr,cc,g.text,glow_style(style_for_alpha(weighted,role,config),glow,config));
                 }
             }
         }
@@ -989,6 +1052,7 @@ int draw_big_focus(Screen& screen,int top,const LyricLine& line,double t,const C
             char c = (g.text.size() == 1 && static_cast<unsigned char>(g.text[0]) < 128) ? g.text[0] : '?';
             const auto& pat = scaled_font_pattern(c,config,layout);
             double alpha = glyph_focus_alpha(line,g,t,config);
+            const double glow = karaoke_amount(line,g,t,config);
             if(style_name == "grow" || style_name == "swipe_left" || style_name == "swipe_right" || style_name == "slide_left" || style_name == "slide_right" || style_name == "slide_up" || style_name == "slide_down" || style_name == "dissolve" || style_name == "ripple" || style_name == "curtain") {
                 if(vertical_morph) alpha *= 0.18 + 0.82 * smootherstep(tr);
                 else alpha *= 0.40 + 0.60 * std::clamp(tr * 1.35,0.0,1.0);
@@ -1007,7 +1071,7 @@ int draw_big_focus(Screen& screen,int top,const LyricLine& line,double t,const C
                     if(!sliding || !config.transition_motion_blur) {
                         const int row = static_cast<int>(std::lround(ty));
                         const int col = static_cast<int>(std::lround(tx));
-                        const CellStyle st = style_for_alpha(alpha * mask_alpha,ColorRole::Focus,config);
+                        const CellStyle st = glow_style(style_for_alpha(alpha * mask_alpha,ColorRole::Focus,config),glow,config);
                         if(row >= 1 && row <= screen.rows() && col >= 1 && col <= screen.cols()) screen.put(row,col,pat[static_cast<size_t>(py)][static_cast<size_t>(px)],st);
                     } else {
                         const int x0 = static_cast<int>(std::floor(tx));
@@ -1026,7 +1090,7 @@ int draw_big_focus(Screen& screen,int top,const LyricLine& line,double t,const C
                             double factor = blur * tap.w;
                             if(tap.dx == primary_dx && tap.dy == primary_dy) factor += 1.0 - blur;
                             const double weighted = alpha * mask_alpha * std::clamp(factor,0.0,1.0);
-                            const CellStyle st = style_for_alpha(weighted,ColorRole::Focus,config);
+                            const CellStyle st = glow_style(style_for_alpha(weighted,ColorRole::Focus,config),glow,config);
                             const int row = y0 + tap.dy,col = x0 + tap.dx;
                             if(row >= 1 && row <= screen.rows() && col >= 1 && col <= screen.cols()) screen.put_brighter(row,col,pat[static_cast<size_t>(py)][static_cast<size_t>(px)],st);
                         }
@@ -1196,6 +1260,12 @@ struct VisualState {
     bool bursting = false;
     double burst_intro = 0.0;
     Clock::time_point burst_since{};
+    std::string list_key;
+    double list_scroll = 0.0;
+    Clock::time_point list_tick{};
+    bool list_animating = false;
+    int manual_scroll = 0;
+    Clock::time_point manual_until{};
 };
 struct ActiveLayerPlacement {
     int index = -1;
@@ -1410,7 +1480,54 @@ void draw_wait_context(Screen& screen,const Lyrics& lyrics,const GapInfo& gap,in
         }
     }
 }
-Screen compose_frame(const Lyrics* lyrics,double t,const std::string& status,const Config& config,TermSize size,VisualState& visual,Clock::time_point now = Clock::now()) {
+void draw_list_view(Screen& screen,const Lyrics& lyrics,double t,const Config& config,VisualState& visual,Clock::time_point now) {
+    const auto seq = primary_visible_indices(lyrics);
+    visual.list_animating = false;
+    if(seq.empty()) return;
+    const int focus = focus_line_index(lyrics,t);
+    int anchor = 0;
+    for(size_t i = 0;i < seq.size();++i) {
+        if(seq[i] == focus) { anchor = static_cast<int>(i); break; }
+        if(lyrics.lines[static_cast<size_t>(seq[i])].start <= t) anchor = static_cast<int>(i);
+    }
+    const bool highlighted = line_active(lyrics.lines[static_cast<size_t>(seq[static_cast<size_t>(anchor)])],t);
+    if(now >= visual.manual_until) visual.manual_scroll = 0;
+    visual.manual_scroll = std::clamp(visual.manual_scroll,-anchor,static_cast<int>(seq.size()) - 1 - anchor);
+    const double target = anchor + visual.manual_scroll;
+    if(visual.list_key != lyrics.visual_key || config.list_scroll_seconds <= 0.0) { visual.list_key = lyrics.visual_key; visual.list_scroll = target; }
+    else {
+        const double dt = std::clamp(std::chrono::duration<double>(now - visual.list_tick).count(),0.0,0.25);
+        visual.list_scroll += (target - visual.list_scroll) * (1.0 - std::exp(-dt * 4.0 / config.list_scroll_seconds));
+        if(std::abs(target - visual.list_scroll) < 0.01) visual.list_scroll = target;
+    }
+    visual.list_tick = now;
+    visual.list_animating = visual.list_scroll != target;
+    const int step = std::max(1,config.line_spacing);
+    const int center = std::max(1,screen.rows() * 2 / 5);
+    const int pad = std::min(config.horizontal_padding,std::max(0,(screen.cols() - 8) / 4));
+    const int left = config.list_alignment == "left" ? pad + 3 : 0;
+    Config row_config = config;
+    row_config.horizontal_padding = pad;
+    for(size_t i = 0;i < seq.size();++i) {
+        const double distance = static_cast<double>(i) - visual.list_scroll;
+        const int row = static_cast<int>(std::lround(center + distance * step));
+        if(row < 1 || row > screen.rows()) continue;
+        const auto& line = lyrics.lines[static_cast<size_t>(seq[i])];
+        if(highlighted && static_cast<int>(i) == anchor) {
+            draw_progressive_normal_row(screen,row,line,t,std::max(config.focus_dim_alpha,0.55),1.0,ColorRole::Focus,row_config,left);
+            int text_left = left;
+            if(left <= 0) text_left = std::max(1,(screen.cols() - text_cell_width(utf8_clip_cells(line.text,std::max(1,screen.cols() - pad * 2)))) / 2 + 1);
+            screen.put(row,std::max(1,text_left - 2),"▶",style_for_alpha(1.0,ColorRole::Focus,config));
+            const Rgb bar = mix_rgb(accent_rgb(config),base_rgb(config),0.30);
+            for(int col = std::max(1,pad);col <= std::min(screen.cols(),screen.cols() - pad + 1);++col) screen.at(row,col).style = with_bg(screen.at(row,col).style,bar);
+            if(!gap_before_line(lyrics,seq[i],config.waiting_min_gap)) draw_line_transition(screen,row,line,t,config);
+        } else if(line_active(line,t)) draw_progressive_normal_row(screen,row,line,t,config.concurrent_alpha * 0.42,config.concurrent_alpha,ColorRole::Concurrent,row_config,left);
+        else draw_centered_row(screen,row,line.text,config.context_alpha * std::max(0.25,1.0 - 0.12 * (std::abs(distance) - 1.0)),ColorRole::Context,row_config,left);
+    }
+}
+Screen compose_frame(const Lyrics* lyrics,double t,const std::string& status,const Config& requested_config,TermSize size,VisualState& visual,Clock::time_point now = Clock::now()) {
+    Config config = requested_config;
+    if(config.view == "compact") config.big_font = false;
     Screen screen(size.cols,size.rows);
     if(!lyrics || lyrics->lines.empty()) {
         visual.active_lane_for_line.clear();
@@ -1420,6 +1537,12 @@ Screen compose_frame(const Lyrics* lyrics,double t,const std::string& status,con
         draw_centered_row(screen,std::max(1,size.rows / 2),status.empty() ? "Waiting for lyrics…" : status,0.76,ColorRole::Status,config);
         return screen;
     }
+    if(config.view == "list") {
+        visual.waiting = false; visual.bursting = false;
+        draw_list_view(screen,*lyrics,t,config,visual,now);
+        return screen;
+    }
+    visual.list_animating = false;
     if(config.waiting_animation && focus_line_index(*lyrics,t) < 0) {
         if(auto gap = waiting_gap_at(*lyrics,t,config.waiting_min_gap)) {
             const auto& key = visual_lyrics_key(*lyrics);
@@ -1515,7 +1638,7 @@ Screen combine_transition_frames(const Screen& outgoing,const Screen& incoming,d
     const Screen overlay = animate_window_frame(incoming,progress,true,config);
     for(int row = 1;row <= result.rows();++row) for(int col = 1;col <= result.cols();++col) {
         const Cell& cell = overlay.at(row,col);
-        if(!cell.continuation && cell.glyph != " " && !cell.glyph.empty()) result.put_brighter(row,col,cell.glyph,cell.style);
+        if(!cell.continuation && (cell.glyph != " " || cell.style.has_bg) && !cell.glyph.empty()) result.put_brighter(row,col,cell.glyph,cell.style);
     }
     return result;
 }
@@ -1585,7 +1708,7 @@ struct SongWindowTransition {
             handoff_correction = rate > 0.0 ? preview - t : 0.0;
             if(std::abs(handoff_correction) * 1000.0 >= config.sync_seek_threshold_ms) handoff_correction = 0.0;
             handoff_position = position; handoff_rate = rate; handoff_offset_ms = offset; handoff_started = now; handoff_sampled = now;
-            handoff_decay = std::max(0.08 / config.sync_correction,std::abs(handoff_correction) / std::max(0.000001,rate * 0.5));
+            handoff_decay = sync_decay_seconds(handoff_correction,rate,config);
             return live_time();
         };
         double frame_time = t;
@@ -1671,12 +1794,689 @@ void render_plain_change(const Lyrics* lyrics,double t,int& last_index,const std
         last_index = idx;
     }
 }
+void fft(std::vector<std::complex<float>>& a) {
+    const size_t n = a.size();
+    for(size_t i = 1,j = 0;i < n;++i) { size_t bit = n >> 1; for(;j & bit;bit >>= 1) j ^= bit; j ^= bit; if(i < j) std::swap(a[i],a[j]); }
+    for(size_t len = 2;len <= n;len <<= 1) {
+        const float angle = -6.2831853f / static_cast<float>(len);
+        const std::complex<float> step(std::cos(angle),std::sin(angle));
+        for(size_t i = 0;i < n;i += len) {
+            std::complex<float> w(1.0f);
+            for(size_t j = 0;j < len / 2;++j) { const auto u = a[i + j],v = a[i + j + len / 2] * w; a[i + j] = u + v; a[i + j + len / 2] = u - v; w *= step; }
+        }
+    }
+}
+// Power in dB for `bands` log-spaced bands from 40 Hz to 16 kHz; samples.size() must be a power of two.
+std::vector<float> spectrum_db(const std::vector<float>& samples,double rate,int bands) {
+    const size_t n = samples.size();
+    std::vector<std::complex<float>> x(n);
+    for(size_t i = 0;i < n;++i) x[i] = samples[i] * static_cast<float>(0.5 - 0.5 * std::cos(6.283185307179586 * static_cast<double>(i) / static_cast<double>(n - 1)));
+    fft(x);
+    std::vector<float> out(static_cast<size_t>(bands));
+    for(int b = 0;b < bands;++b) {
+        const double lo = 40.0 * std::pow(400.0,static_cast<double>(b) / bands),hi = 40.0 * std::pow(400.0,static_cast<double>(b + 1) / bands);
+        const size_t first = std::min(n / 2 - 1,static_cast<size_t>(lo * static_cast<double>(n) / rate));
+        const size_t last = std::clamp(static_cast<size_t>(std::ceil(hi * static_cast<double>(n) / rate)),first + 1,n / 2);
+        double power = 0.0;
+        for(size_t k = first;k < last;++k) power += std::norm(x[k]);
+        out[static_cast<size_t>(b)] = static_cast<float>(10.0 * std::log10(power / static_cast<double>(last - first) + 1e-12));
+    }
+    return out;
+}
+#ifdef _WIN32
+// Completion callback for ActivateAudioInterfaceAsync (per-process loopback needs the async activation path).
+struct ActivationWaiter : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,Microsoft::WRL::FtmBase,IActivateAudioInterfaceCompletionHandler> {
+    HANDLE done = CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    HRESULT result = E_FAIL;
+    Microsoft::WRL::ComPtr<IAudioClient> client;
+    ~ActivationWaiter() override { if(done) CloseHandle(done); }
+    STDMETHOD(ActivateCompleted)(IActivateAudioInterfaceAsyncOperation* operation) override {
+        HRESULT activated = E_FAIL;
+        Microsoft::WRL::ComPtr<IUnknown> unknown;
+        result = operation->GetActivateResult(&activated,&unknown);
+        if(SUCCEEDED(result)) result = activated;
+        if(SUCCEEDED(result)) result = unknown.As(&client);
+        SetEvent(done);
+        return S_OK;
+    }
+};
+DWORD find_process(const wchar_t* name,DWORD parent = 0) {
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+    if(snapshot == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W entry{}; entry.dwSize = sizeof(entry);
+    DWORD pid = 0;
+    for(BOOL more = Process32FirstW(snapshot,&entry);more && !pid;more = Process32NextW(snapshot,&entry)) if(_wcsicmp(entry.szExeFile,name) == 0 && (!parent || entry.th32ParentProcessID == parent)) pid = entry.th32ProcessID;
+    CloseHandle(snapshot);
+    return pid;
+}
+#endif
+// Live spectrum of Cider's audio. levels() is empty while there is no live source (the bars then fall back to a pattern).
+// Windows: per-process loopback of Cider.exe and its children (Windows 10 2004+), else the default output device.
+// Linux: the default PulseAudio/PipeWire monitor through `parec`. shortcut: that hears all system audio; macOS has no source.
+class AudioSpectrum {
+public:
+    static constexpr int kBands = 48;
+    explicit AudioSpectrum(std::string source) : source_(std::move(source)),thread_([this] { run(); }) {}
+    ~AudioSpectrum() { stop_ = true; if(thread_.joinable()) thread_.join(); }
+    std::vector<float> levels() const { std::lock_guard<std::mutex> lock(mutex_); return levels_; }
+private:
+    static constexpr size_t kWindow = 2048;
+    bool running() const { return !stop_ && g_running; }
+    void push(float sample) { ring_[write_++ % kWindow] = sample; last_audio_ = Clock::now(); }
+    void publish_none() { std::lock_guard<std::mutex> lock(mutex_); levels_.clear(); }
+    void wait(int ms) { for(int i = 0;i < ms / 50 && running();++i) std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+    // Called often by the capture loop; analyses about 45 times a second.
+    void tick() {
+        const auto now = Clock::now();
+        const double dt = std::chrono::duration<double>(now - last_frame_).count();
+        if(dt < 1.0 / 45.0) return;
+        last_frame_ = now;
+        // Loopback delivers nothing while nothing plays, so stale samples count as silence.
+        if(now - last_audio_ > std::chrono::milliseconds(120)) std::fill(ring_.begin(),ring_.end(),0.0f);
+        std::vector<float> window(kWindow);
+        for(size_t i = 0;i < kWindow;++i) window[i] = ring_[(write_ + i) % kWindow];
+        auto db = spectrum_db(window,rate_,kBands);
+        for(int b = 0;b < kBands;++b) db[static_cast<size_t>(b)] += 14.0f * static_cast<float>(b) / kBands; // highs carry less energy
+        peak_db_ = std::max<double>({0.0,*std::max_element(db.begin(),db.end()),peak_db_ - dt * 4.0});
+        for(int b = 0;b < kBands;++b) {
+            const float target = static_cast<float>(std::clamp((db[static_cast<size_t>(b)] - (peak_db_ - 32.0)) / 32.0,0.0,1.0));
+            float& s = smooth_[static_cast<size_t>(b)];
+            s = target > s ? s + (target - s) * 0.6f : std::max(target,s - static_cast<float>(dt) * 2.2f);
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        levels_ = smooth_;
+    }
+    void run() {
+#ifdef _WIN32
+        using Microsoft::WRL::ComPtr;
+        if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED))) return;
+        const HANDLE ready = CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        while(running() && ready) {
+            ComPtr<IAudioClient> client; ComPtr<IAudioCaptureClient> capture;
+            WAVEFORMATEX pcm{WAVE_FORMAT_PCM,2,48000,48000 * 4,4,16,0};
+            WAVEFORMATEX* format = nullptr;
+            bool ok = false;
+            if(source_ == "cider") {
+                const DWORD cider = find_process(L"Cider.exe");
+                if(!cider) { wait(2000); continue; }
+                // Cider plays through its WebView2 child, whose processes Windows does not count as part of Cider.exe's loopback tree.
+                const DWORD webview = find_process(L"msedgewebview2.exe",cider);
+                const DWORD pid = webview ? webview : cider;
+                AUDIOCLIENT_ACTIVATION_PARAMS params{};
+                params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+                params.ProcessLoopbackParams.TargetProcessId = pid;
+                params.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+                PROPVARIANT activation{}; activation.vt = VT_BLOB; activation.blob.cbSize = sizeof(params); activation.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
+                auto waiter = Microsoft::WRL::Make<ActivationWaiter>();
+                ComPtr<IActivateAudioInterfaceAsyncOperation> operation;
+                ok = waiter && SUCCEEDED(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,__uuidof(IAudioClient),&activation,waiter.Get(),&operation))
+                    && WaitForSingleObject(waiter->done,3000) == WAIT_OBJECT_0 && SUCCEEDED(waiter->result);
+                if(ok) { client = waiter->client; format = &pcm; }
+                else source_ = "system"; // older Windows without per-process loopback
+            } else {
+                ComPtr<IMMDeviceEnumerator> enumerator; ComPtr<IMMDevice> device;
+                ok = SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&enumerator)))
+                    && SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender,eConsole,&device))
+                    && SUCCEEDED(device->Activate(__uuidof(IAudioClient),CLSCTX_ALL,nullptr,reinterpret_cast<void**>(client.GetAddressOf())))
+                    && SUCCEEDED(client->GetMixFormat(&format));
+            }
+            const bool is_float = ok && (format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT || (format->wFormatTag == WAVE_FORMAT_EXTENSIBLE && reinterpret_cast<WAVEFORMATEXTENSIBLE*>(format)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT));
+            ok = ok && ((is_float && format->wBitsPerSample == 32) || (!is_float && format->wBitsPerSample == 16))
+                && SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED,AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,2000000,0,format,nullptr))
+                && SUCCEEDED(client->SetEventHandle(ready))
+                && SUCCEEDED(client->GetService(IID_PPV_ARGS(&capture)))
+                && SUCCEEDED(client->Start());
+            const UINT32 channels = ok ? format->nChannels : 1;
+            rate_ = ok ? format->nSamplesPerSec : 48000.0;
+            while(ok && running()) {
+                WaitForSingleObject(ready,20);
+                UINT32 packet = 0;
+                while((ok = SUCCEEDED(capture->GetNextPacketSize(&packet))) && packet > 0) {
+                    BYTE* data = nullptr; UINT32 frames = 0; DWORD flags = 0;
+                    if(!(ok = SUCCEEDED(capture->GetBuffer(&data,&frames,&flags,nullptr,nullptr)))) break;
+                    for(UINT32 f = 0;f < frames;++f) {
+                        float sum = 0.0f;
+                        if(!(flags & AUDCLNT_BUFFERFLAGS_SILENT)) for(UINT32 c = 0;c < channels;++c) sum += is_float ? reinterpret_cast<const float*>(data)[f * channels + c] : reinterpret_cast<const std::int16_t*>(data)[f * channels + c] / 32768.0f;
+                        push(sum / static_cast<float>(channels));
+                    }
+                    capture->ReleaseBuffer(frames);
+                }
+                tick();
+            }
+            if(client) client->Stop();
+            if(format && format != &pcm) CoTaskMemFree(format);
+            publish_none();
+            wait(2000); // Cider closed or the device changed: try again
+        }
+        if(ready) CloseHandle(ready);
+        CoUninitialize();
+#else
+        while(running()) {
+            int fds[2];
+            if(pipe(fds) != 0) return;
+            const pid_t child = fork();
+            if(child == 0) {
+                const int null_fd = open("/dev/null",O_WRONLY);
+                dup2(fds[1],STDOUT_FILENO); if(null_fd >= 0) dup2(null_fd,STDERR_FILENO);
+                close(fds[0]); close(fds[1]);
+                execlp("parec","parec","--raw","--format=float32le","--rate=48000","--channels=1","--latency-msec=20","-d","@DEFAULT_MONITOR@",static_cast<char*>(nullptr));
+                _exit(127);
+            }
+            close(fds[1]);
+            if(child < 0) { close(fds[0]); return; }
+            rate_ = 48000.0;
+            bool heard = false;
+            char raw[8192];
+            size_t pending = 0;
+            for(bool alive = true;alive && running();) {
+                pollfd readable{fds[0],POLLIN,0};
+                if(poll(&readable,1,20) > 0) {
+                    const ssize_t count = read(fds[0],raw + pending,sizeof(raw) - pending);
+                    if(count <= 0) alive = false;
+                    else {
+                        heard = true;
+                        pending += static_cast<size_t>(count);
+                        size_t used = 0;
+                        for(;used + 4 <= pending;used += 4) { float sample; std::memcpy(&sample,raw + used,4); push(sample); }
+                        std::memmove(raw,raw + used,pending - used); pending -= used;
+                    }
+                }
+                tick();
+            }
+            kill(child,SIGTERM);
+            waitpid(child,nullptr,0);
+            close(fds[0]);
+            publish_none();
+            if(!heard) return; // no parec (or no PulseAudio/PipeWire): keep the fallback pattern
+            wait(2000);
+        }
+#endif
+    }
+    std::string source_;
+    std::vector<float> ring_ = std::vector<float>(kWindow,0.0f);
+    std::vector<float> smooth_ = std::vector<float>(kBands,0.0f);
+    size_t write_ = 0;
+    double peak_db_ = 0.0; // floor: anything 32 dB below this is silence (Cider streams near-silent samples while paused)
+    double rate_ = 48000.0;
+    Clock::time_point last_audio_ = Clock::now(),last_frame_ = Clock::now();
+    std::atomic<bool> stop_{false};
+    mutable std::mutex mutex_;
+    std::vector<float> levels_;
+    std::thread thread_; // last, so everything above exists before run() starts
+};
+// png: the downloaded file when it is a PNG (for the kitty protocol, where the terminal decodes it).
+// pixels: decoded RGB, Windows only (WIC), for sixel and half-block drawing.
+struct ArtImage { int width = 0,height = 0; std::vector<Rgb> pixels; std::string png; };
+std::shared_ptr<const ArtImage> load_art(const std::string& url) {
+    if(url.rfind("https://",0) != 0 || url.size() > 2000 || std::any_of(url.begin(),url.end(),[](char c) { return static_cast<unsigned char>(c) < 33 || static_cast<unsigned char>(c) > 126 || c == '\'' || c == '"' || c == '\\'; })) return nullptr;
+    constexpr size_t kMaxBytes = 8u * 1024 * 1024; // cover art is far below this
+    std::string bytes;
+#ifdef _WIN32
+    using Microsoft::WRL::ComPtr;
+    const std::wstring wide(url.begin(),url.end());
+    wchar_t host[256] = {},path[2048] = {},extra[1024] = {};
+    URL_COMPONENTS parts{}; parts.dwStructSize = sizeof(parts);
+    parts.lpszHostName = host; parts.dwHostNameLength = 256; parts.lpszUrlPath = path; parts.dwUrlPathLength = 2048; parts.lpszExtraInfo = extra; parts.dwExtraInfoLength = 1024;
+    if(!WinHttpCrackUrl(wide.c_str(),0,0,&parts) || parts.nScheme != INTERNET_SCHEME_HTTPS) return nullptr;
+    struct Handle { HINTERNET h; ~Handle() { if(h) WinHttpCloseHandle(h); } };
+    Handle session{WinHttpOpen(L"CiderTerminalLyrics",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0)};
+    if(!session.h) return nullptr;
+    WinHttpSetTimeouts(session.h,5000,5000,8000,8000);
+    Handle connection{WinHttpConnect(session.h,host,parts.nPort,0)};
+    Handle request{connection.h ? WinHttpOpenRequest(connection.h,L"GET",(std::wstring(path) + extra).c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE) : nullptr};
+    if(!request.h || !WinHttpSendRequest(request.h,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0) || !WinHttpReceiveResponse(request.h,nullptr)) return nullptr;
+    DWORD status = 0,status_size = sizeof(status);
+    if(!WinHttpQueryHeaders(request.h,WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,WINHTTP_HEADER_NAME_BY_INDEX,&status,&status_size,WINHTTP_NO_HEADER_INDEX) || status != 200) return nullptr;
+    for(DWORD available = 0;WinHttpQueryDataAvailable(request.h,&available) && available > 0;) {
+        if(bytes.size() + available > kMaxBytes) return nullptr;
+        const size_t old = bytes.size(); bytes.resize(old + available);
+        DWORD read = 0;
+        if(!WinHttpReadData(request.h,bytes.data() + old,available,&read)) return nullptr;
+        bytes.resize(old + read);
+    }
+#else
+    // curl ships with every common Linux distribution and macOS; the URL was checked above to hold no quotes.
+    FILE* pipe = popen(("curl -sfL --max-time 8 --max-filesize 8388608 -- '" + url + "' 2>/dev/null").c_str(),"r");
+    if(!pipe) return nullptr;
+    char buffer[65536];
+    for(size_t count;(count = std::fread(buffer,1,sizeof(buffer),pipe)) > 0 && bytes.size() <= kMaxBytes;) bytes.append(buffer,count);
+    if(pclose(pipe) != 0 || bytes.size() > kMaxBytes) return nullptr;
+#endif
+    if(bytes.empty()) return nullptr;
+    auto image = std::make_shared<ArtImage>();
+    if(bytes.compare(0,8,"\x89PNG\r\n\x1a\n") == 0) image->png = bytes;
+#ifdef _WIN32
+    if(SUCCEEDED(CoInitializeEx(nullptr,COINIT_MULTITHREADED))) {
+        struct ComScope { ~ComScope() { CoUninitialize(); } } com_scope;
+        constexpr UINT kSize = 320;
+        ComPtr<IWICImagingFactory> factory; ComPtr<IWICStream> stream; ComPtr<IWICBitmapDecoder> decoder; ComPtr<IWICBitmapFrameDecode> frame; ComPtr<IWICBitmapScaler> scaler; ComPtr<IWICFormatConverter> converter;
+        std::vector<BYTE> bgra(kSize * kSize * 4);
+        const bool decoded = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)))
+            && SUCCEEDED(factory->CreateStream(&stream))
+            && SUCCEEDED(stream->InitializeFromMemory(reinterpret_cast<BYTE*>(bytes.data()),static_cast<DWORD>(bytes.size())))
+            && SUCCEEDED(factory->CreateDecoderFromStream(stream.Get(),nullptr,WICDecodeMetadataCacheOnDemand,&decoder))
+            && SUCCEEDED(decoder->GetFrame(0,&frame))
+            && SUCCEEDED(factory->CreateBitmapScaler(&scaler))
+            && SUCCEEDED(scaler->Initialize(frame.Get(),kSize,kSize,WICBitmapInterpolationModeFant))
+            && SUCCEEDED(factory->CreateFormatConverter(&converter))
+            && SUCCEEDED(converter->Initialize(scaler.Get(),GUID_WICPixelFormat32bppBGRA,WICBitmapDitherTypeNone,nullptr,0.0,WICBitmapPaletteTypeCustom))
+            && SUCCEEDED(converter->CopyPixels(nullptr,kSize * 4,static_cast<UINT>(bgra.size()),bgra.data()));
+        if(decoded) {
+            image->width = image->height = static_cast<int>(kSize);
+            for(size_t i = 0;i < bgra.size();i += 4) image->pixels.push_back({bgra[i + 2],bgra[i + 1],bgra[i]});
+        }
+    }
+#endif
+    return image->png.empty() && image->pixels.empty() ? nullptr : image;
+}
+Rgb art_sample(const ArtImage& art,int x0,int x1,int y0,int y1) {
+    long r = 0,g = 0,b = 0,n = 0;
+    for(int y = y0;y < std::max(y1,y0 + 1);++y) for(int x = x0;x < std::max(x1,x0 + 1);++x) { const Rgb& p = art.pixels[static_cast<size_t>(y * art.width + x)]; r += p[0]; g += p[1]; b += p[2]; ++n; }
+    return Rgb{static_cast<int>(r / n),static_cast<int>(g / n),static_cast<int>(b / n)};
+}
+// Fallback when the terminal shows no images: two pixels per cell via the upper half block (fg = top, bg = bottom).
+void draw_art(Screen& screen,int top,int left,int cols,int rows,const ArtImage& art) {
+    for(int y = 0;y < rows;++y) for(int x = 0;x < cols;++x) {
+        const int x0 = x * art.width / cols,x1 = (x + 1) * art.width / cols;
+        const int ya = (2 * y) * art.height / (rows * 2),yb = (2 * y + 1) * art.height / (rows * 2),yc = (2 * y + 2) * art.height / (rows * 2);
+        screen.put(top + y,left + x,"▀",with_bg(rgb_style(art_sample(art,x0,x1,ya,yb)),art_sample(art,x0,x1,yb,yc)));
+    }
+}
+// Sixel image of width x height pixels with a popularity palette (top 255 of 4096 colour bins).
+std::string sixel_encode(const ArtImage& art,int width,int height) {
+    std::vector<Rgb> px(static_cast<size_t>(width) * static_cast<size_t>(height));
+    for(int y = 0;y < height;++y) for(int x = 0;x < width;++x) px[static_cast<size_t>(y * width + x)] = art_sample(art,x * art.width / width,(x + 1) * art.width / width,y * art.height / height,(y + 1) * art.height / height);
+    auto bin = [](const Rgb& c) { return static_cast<size_t>((c[0] >> 4) << 8 | (c[1] >> 4) << 4 | (c[2] >> 4)); };
+    std::vector<long> count(4096),sum_r(4096),sum_g(4096),sum_b(4096);
+    for(const auto& p : px) { const size_t b = bin(p); ++count[b]; sum_r[b] += p[0]; sum_g[b] += p[1]; sum_b[b] += p[2]; }
+    auto mean = [&](size_t b) { return Rgb{static_cast<int>(sum_r[b] / count[b]),static_cast<int>(sum_g[b] / count[b]),static_cast<int>(sum_b[b] / count[b])}; };
+    std::vector<size_t> order(4096);
+    for(size_t i = 0;i < order.size();++i) order[i] = i;
+    std::partial_sort(order.begin(),order.begin() + 255,order.end(),[&](size_t a,size_t b) { return count[a] > count[b]; });
+    std::vector<Rgb> palette;
+    for(size_t i = 0;i < 255 && count[order[i]] > 0;++i) palette.push_back(mean(order[i]));
+    std::vector<int> nearest(4096,-1);
+    std::vector<int> index(px.size());
+    for(size_t i = 0;i < px.size();++i) {
+        const size_t b = bin(px[i]);
+        if(nearest[b] < 0) {
+            const Rgb c = mean(b);
+            long best = -1;
+            for(size_t k = 0;k < palette.size();++k) { const long d = (c[0] - palette[k][0]) * (c[0] - palette[k][0]) + (c[1] - palette[k][1]) * (c[1] - palette[k][1]) + (c[2] - palette[k][2]) * (c[2] - palette[k][2]); if(best < 0 || d < best) { best = d; nearest[b] = static_cast<int>(k); } }
+        }
+        index[i] = nearest[b];
+    }
+    std::string out = "\x1bP0;1;0q\"1;1;" + std::to_string(width) + ';' + std::to_string(height);
+    for(size_t k = 0;k < palette.size();++k) out += '#' + std::to_string(k) + ";2;" + std::to_string(palette[k][0] * 100 / 255) + ';' + std::to_string(palette[k][1] * 100 / 255) + ';' + std::to_string(palette[k][2] * 100 / 255);
+    std::vector<char> used(palette.size());
+    for(int y0 = 0;y0 < height;y0 += 6) {
+        std::fill(used.begin(),used.end(),'\0');
+        for(int y = y0;y < std::min(height,y0 + 6);++y) for(int x = 0;x < width;++x) used[static_cast<size_t>(index[static_cast<size_t>(y * width + x)])] = 1;
+        bool first = true;
+        for(size_t k = 0;k < palette.size();++k) {
+            if(!used[k]) continue;
+            if(!first) out += '$';
+            first = false;
+            out += '#' + std::to_string(k);
+            char last = 0;
+            int run = 0;
+            auto flush = [&] { if(run > 3) out += '!' + std::to_string(run) + last; else out.append(static_cast<size_t>(run),last); };
+            for(int x = 0;x < width;++x) {
+                int bits = 0;
+                for(int k6 = 0;k6 < 6 && y0 + k6 < height;++k6) if(index[static_cast<size_t>((y0 + k6) * width + x)] == static_cast<int>(k)) bits |= 1 << k6;
+                const char ch = static_cast<char>(63 + bits);
+                if(ch == last) ++run; else { if(run) flush(); last = ch; run = 1; }
+            }
+            flush();
+        }
+        out += '-';
+    }
+    return out + "\x1b\\";
+}
+std::string base64(const std::string& in) {
+    static const char* table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((in.size() + 2) / 3 * 4);
+    for(size_t i = 0;i < in.size();i += 3) {
+        const unsigned v = static_cast<unsigned char>(in[i]) << 16 | (i + 1 < in.size() ? static_cast<unsigned char>(in[i + 1]) << 8 : 0u) | (i + 2 < in.size() ? static_cast<unsigned char>(in[i + 2]) : 0u);
+        out += table[v >> 18 & 63]; out += table[v >> 12 & 63];
+        out += i + 1 < in.size() ? table[v >> 6 & 63] : '='; out += i + 2 < in.size() ? table[v & 63] : '=';
+    }
+    return out;
+}
+constexpr const char* kKittyImageId = "7331";
+// kitty graphics protocol (kitty, WezTerm, Ghostty): the terminal decodes the PNG and scales it to cols x rows cells.
+std::string kitty_place(const std::string& png,int cols,int rows) {
+    const std::string data = base64(png);
+    std::string out;
+    for(size_t i = 0;i < data.size();i += 4096) {
+        const char* more = i + 4096 < data.size() ? "1" : "0";
+        out += i == 0 ? std::string("\x1b_Ga=T,f=100,q=2,C=1,i=") + kKittyImageId + ",c=" + std::to_string(cols) + ",r=" + std::to_string(rows) + ",m=" + more : std::string("\x1b_Gm=") + more;
+        out += ';' + data.substr(i,4096) + "\x1b\\";
+    }
+    return out;
+}
+std::string kitty_delete() { return std::string("\x1b_Ga=d,d=I,q=2,i=") + kKittyImageId + "\x1b\\"; }
+std::string env_value(const char* name) {
+#ifdef _WIN32
+    char* value = nullptr; size_t length = 0;
+    std::string out;
+    if(_dupenv_s(&value,&length,name) == 0 && value) { out = value; std::free(value); }
+    return out;
+#else
+    const char* value = std::getenv(name);
+    return value ? value : "";
+#endif
+}
+// album_art=auto picks the best the terminal can show: kitty protocol, then sixel (Windows Terminal), then half blocks.
+std::string effective_art_mode(const Config& config) {
+    if(config.album_art != "auto") return config.album_art;
+    if(g_basic_ansi) return "blocks";
+    const std::string term = env_value("TERM"),program = env_value("TERM_PROGRAM");
+    if(!env_value("KITTY_WINDOW_ID").empty() || term == "xterm-kitty" || term == "xterm-ghostty" || program == "WezTerm" || program == "ghostty") return "kitty";
+    if(!env_value("WT_SESSION").empty()) return "sixel";
+    return "blocks";
+}
+bool art_usable(const ArtImage* art,const std::string& mode) { return art && (mode == "kitty" ? !art->png.empty() : mode != "off" && !art->pixels.empty()); }
+struct Rect { int top = 1,left = 1,rows = 1,cols = 1; };
+bool modern_look(const Config& c,TermSize s) { return c.look == "modern" && s.cols >= 50 && s.rows >= 12; }
+int sidebar_width(const Config& c,TermSize s) { return c.show_sidebar && s.cols >= 84 ? std::clamp(s.cols / 4,24,36) : 0; }
+int progress_row(const Config& c,TermSize s) { return c.show_key_hints ? s.rows - 3 : s.rows - 1; }
+// Where the lyrics go: the whole terminal in the classic look, the framed pane in the modern one.
+Rect content_rect(const Config& c,TermSize s) {
+    if(!modern_look(c,s)) return {1,1,s.rows,s.cols};
+    const int pane_left = sidebar_width(c,s) ? sidebar_width(c,s) + 3 : 2;
+    return {4,pane_left + 1,std::max(1,progress_row(c,s) - 5),std::max(1,s.cols - pane_left - 2)};
+}
+std::string clock_text(double seconds) {
+    const int s = std::max(0,static_cast<int>(seconds));
+    char buffer[24];
+    std::snprintf(buffer,sizeof(buffer),"%02d:%02d",s / 60,s % 60);
+    return buffer;
+}
+void draw_visualizer(Screen& screen,int top,int bottom,int left,int width,double t,const std::vector<float>& spectrum,const Config& config) {
+    static const char* levels[] = {" ","▁","▂","▃","▄","▅","▆","▇","█"};
+    const int rows = bottom - top + 1,bars = std::max(1,(width + 1) / 2);
+    const CellStyle style = rgb_style(mix_rgb(accent_rgb(config),{255,255,255},0.15));
+    for(int i = 0;i < bars;++i) {
+        double v = 0.0;
+        if(!spectrum.empty()) { const size_t n = spectrum.size(); for(size_t b = static_cast<size_t>(i) * n / static_cast<size_t>(bars);b < std::max<size_t>(static_cast<size_t>(i) * n / static_cast<size_t>(bars) + 1,static_cast<size_t>(i + 1) * n / static_cast<size_t>(bars));++b) v = std::max<double>(v,spectrum[b]); }
+        else v = 0.5 + 0.5 * std::sin(t * 2.3 + i * 0.9) * std::sin(t * 1.3 + i * 0.37 + std::sin(t * 0.7 + i)); // shortcut: no live audio here (non-Windows or no output device), decorative pattern instead
+        const int height = static_cast<int>(std::lround(std::clamp(v,0.04,1.0) * rows * 8));
+        for(int r = 0;r < rows;++r) { const int fill = std::clamp(height - r * 8,0,8); if(fill) screen.put(bottom - r,left + i * 2,levels[fill],style); }
+    }
+}
+// art_rect receives where a terminal image (kitty/sixel) should go; it stays empty when there is none.
+void draw_modern_chrome(Screen& screen,const Screen& content,const Rect& area,const Playback& playback,double position,const std::string& toast,const ArtImage* art,const std::string& art_mode,Rect& art_rect,const std::vector<float>& spectrum,const Config& config) {
+    art_rect = Rect{0,0,0,0};
+    const int W = screen.cols(),H = screen.rows();
+    const Rgb accent = accent_rgb(config),base = base_rgb(config),focus{config.focus_r,config.focus_g,config.focus_b},muted{config.context_r,config.context_g,config.context_b};
+    const CellStyle line = rgb_style(mix_rgb(accent,base,0.45)),accent_bold = rgb_style(accent,true),text = rgb_style(focus),dim = rgb_style(muted);
+    const int sw = sidebar_width(config,{W,H}),prow = progress_row(config,{W,H}),divider = sw ? sw + 2 : 0;
+    for(int y = 1;y <= area.rows;++y) for(int x = 1;x <= area.cols;++x) screen.at(area.top + y - 1,area.left + x - 1) = content.at(y,x);
+    auto hline = [&](int row,const char* l,const char* r) { screen.put(row,1,l,line); for(int x = 2;x < W;++x) screen.put(row,x,"─",line); screen.put(row,W,r,line); };
+    hline(1,"╭","╮"); hline(3,"├","┤"); hline(H,"╰","╯");
+    if(config.show_key_hints) hline(H - 2,"├","┤");
+    for(int y = 2;y < H;++y) if(y != 3 && !(config.show_key_hints && y == H - 2)) { screen.put(y,1,"│",line); screen.put(y,W,"│",line); }
+    if(divider) { screen.put(3,divider,"┬",line); for(int y = 4;y <= prow;++y) screen.put(y,divider,"│",line); screen.put(config.show_key_hints ? H - 2 : H,divider,"┴",line); }
+    const std::string state = playback.connection_lost ? "⟳ Reconnecting" : playback.state == "playing" ? "▶ Playing" : playback.state == "paused" ? "⏸ Paused" : "■ Stopped";
+    const int state_w = text_cell_width(state),toast_w = std::min(text_cell_width(toast),W / 3);
+    int col = draw_text(screen,2,3,"♫ ",accent_bold,2);
+    const std::string heading = sw || playback.name.empty() ? "Cider Lyrics" : terminal_text(playback.name + (playback.artist.empty() ? "" : " — " + playback.artist));
+    draw_text(screen,2,col,heading,text,toast.empty() ? W - state_w - col - 4 : (W - toast_w) / 2 - col - 1);
+    if(!toast.empty()) draw_text(screen,2,(W - toast_w) / 2 + 1,toast,dim,toast_w);
+    draw_text(screen,2,W - 1 - state_w,state,accent_bold,state_w);
+    if(sw) {
+        int row = 5;
+        const int limit = prow - (config.show_visualizer ? 4 : 0);
+        const int art_rows = art_usable(art,art_mode) ? std::min((sw - 1) / 2,limit - row - 8) : 0;
+        if(art_rows >= 4) {
+            const Rect cells{row,3 + (sw - 1 - art_rows * 2) / 2,art_rows,art_rows * 2};
+            if(art_mode == "blocks") draw_art(screen,cells.top,cells.left,cells.cols,cells.rows,*art);
+            else art_rect = cells; // left blank here; the image is written over these cells after the frame
+            row += art_rows + 1;
+        }
+        for(const auto& [label,value] : std::array<std::pair<const char*,std::string>,3>{{{"Title",playback.name},{"Artist",playback.artist},{"Album",playback.album}}}) {
+            if(row + 1 > limit) break;
+            draw_text(screen,row++,3,label,rgb_style(accent),sw - 1);
+            draw_text(screen,row++,3,value.empty() ? "—" : terminal_text(value),text,sw - 1);
+            ++row;
+        }
+        if(config.show_visualizer && prow - 2 >= row) draw_visualizer(screen,prow - 2,prow,3,sw - 1,position,spectrum,config);
+    }
+    const int pane_left = divider ? divider + 1 : 2;
+    const std::string elapsed = clock_text(position),total = clock_text(playback.duration);
+    const int bar_start = draw_text(screen,prow,pane_left + 1,elapsed,text,10) + 2;
+    const int total_col = W - 1 - text_cell_width(total);
+    const int bar_w = total_col - 2 - bar_start;
+    const int filled = playback.duration > 0.0 ? static_cast<int>(std::lround(std::clamp(position / playback.duration,0.0,1.0) * bar_w)) : 0;
+    for(int x = 0;x < bar_w;++x) screen.put(prow,bar_start + x,x < filled ? "━" : "─",x < filled ? rgb_style(accent) : rgb_style(mix_rgb(muted,base,0.55)));
+    draw_text(screen,prow,total_col,total,text,10);
+    if(config.show_key_hints) {
+        static const std::pair<const char*,const char*> hints[] = {{"Space","Play/Pause"},{"←→","Seek"},{"n p","Track"},{"↑↓","Scroll"},{"v","View"},{"f","Look"},{"t","Theme"},{"o","Settings"},{"?","Help"},{"q","Quit"}};
+        const CellStyle keycap = with_bg(rgb_style(mix_rgb(accent,{255,255,255},0.45),true),mix_rgb(accent,base,0.78));
+        int c = 3;
+        for(const auto& [key,label] : hints) {
+            const int need = text_cell_width(key) + text_cell_width(label) + 5;
+            if(c + need > W) break;
+            c = draw_text(screen,H - 1,c,std::string(" ") + key + " ",keycap,need);
+            c = draw_text(screen,H - 1,c + 1,label,dim,need) + 2;
+        }
+    }
+}
+Rgb panel_rgb(const Config& c) { return mix_rgb(base_rgb(c),accent_rgb(c),0.08); }
+// Centered inside `bounds` (the lyrics pane in the modern look, so overlays never cover the sidebar art).
+Rect draw_panel(Screen& screen,const Rect& bounds,int rows,int cols,const std::string& title,const Config& config) {
+    rows = std::clamp(rows,3,bounds.rows); cols = std::clamp(cols,6,bounds.cols);
+    const int top = bounds.top + (bounds.rows - rows) / 2,left = bounds.left + (bounds.cols - cols) / 2;
+    const Rgb panel = panel_rgb(config);
+    const CellStyle border = with_bg(rgb_style(accent_rgb(config)),panel),fill = with_bg(CellStyle{},panel);
+    for(int y = top;y < top + rows;++y) for(int x = left;x < left + cols;++x) {
+        const bool edge_y = y == top || y == top + rows - 1,edge_x = x == left || x == left + cols - 1;
+        const char* glyph = edge_y && edge_x ? (y == top ? (x == left ? "╭" : "╮") : (x == left ? "╰" : "╯")) : edge_y ? "─" : edge_x ? "│" : " ";
+        screen.put(y,x,glyph,edge_y || edge_x ? border : fill);
+    }
+    draw_text(screen,top,left + 2," " + title + " ",with_bg(rgb_style(accent_rgb(config),true),panel),cols - 4);
+    return {top + 1,left + 2,rows - 2,cols - 4};
+}
+struct SettingsMenu {
+    bool open = false;
+    int selected = 0;
+    Config before;
+    std::vector<const ConfigField*> fields;
+};
+std::vector<const ConfigField*> editable_fields() {
+    static const std::set<std::string> hidden{"apptoken","auto_authorize","api_host","api_port","connect_timeout_ms","terminal_mode","context_spread","text_scale","primary_r","primary_g","primary_b","secondary_r","secondary_g","secondary_b"};
+    std::vector<const ConfigField*> out;
+    for(const auto& field : config_schema()) if(!hidden.count(field.key)) out.push_back(&field);
+    return out;
+}
+double nice_step(double raw) {
+    const double p = std::pow(10.0,std::floor(std::log10(std::max(raw,1e-9))));
+    return raw >= 5 * p ? 5 * p : raw >= 2 * p ? 2 * p : p;
+}
+void adjust_field(Config& c,const ConfigField& field,int direction) {
+    std::visit([&](auto member) {
+        using T = std::decay_t<decltype(c.*member)>;
+        if constexpr(std::is_same_v<T,bool>) c.*member = !(c.*member);
+        else if constexpr(std::is_same_v<T,std::string>) {
+            std::vector<std::string> options;
+            std::stringstream in(field.choices);
+            for(std::string option;std::getline(in,option,'|');) options.push_back(option);
+            if(options.empty()) return;
+            const int n = static_cast<int>(options.size());
+            const auto found = std::find(options.begin(),options.end(),c.*member);
+            const int i = found == options.end() ? 0 : static_cast<int>(found - options.begin());
+            c.*member = options[static_cast<size_t>(((i + direction) % n + n) % n)];
+        } else {
+            const double range = field.maximum - field.minimum;
+            const double step = std::is_same_v<T,int> ? std::max(1.0,nice_step(range / 60.0)) : nice_step(range / 40.0);
+            double v = static_cast<double>(c.*member);
+            if(field.allow_zero && v == 0.0) v = direction > 0 ? field.minimum : 0.0;
+            else { v += direction * step; v = field.allow_zero && v < field.minimum ? 0.0 : std::clamp(v,field.minimum,field.maximum); }
+            if constexpr(std::is_same_v<T,int>) c.*member = static_cast<int>(std::lround(v)); else c.*member = v;
+        }
+    },field.member);
+}
+void self_check_settings() {
+    assert(nice_step(0.049) == 0.02 && nice_step(80.0) == 50.0 && nice_step(1.0) == 1.0);
+    Config c;
+    const auto find = [](const char* key) { return *std::find_if(config_schema().begin(),config_schema().end(),[&](const ConfigField& f){return std::string(f.key) == key;}); };
+    adjust_field(c,find("look"),1); assert(c.look == "classic");
+    adjust_field(c,find("look"),1); assert(c.look == "modern");
+    adjust_field(c,find("view"),-1); assert(c.view == "compact");
+    adjust_field(c,find("big_font_width_scale"),-1); assert(c.big_font_width_scale == 0.0);
+    adjust_field(c,find("big_font_width_scale"),1); assert(c.big_font_width_scale == 0.1);
+    adjust_field(c,find("big_font_width_scale"),-1); assert(c.big_font_width_scale == 0.0);
+    c.fps = 144; adjust_field(c,find("fps"),1); assert(c.fps == 144);
+    adjust_field(c,find("bold_text"),1); assert(!c.bold_text);
+    (void)c;
+    std::vector<float> tone(2048);
+    for(size_t i = 0;i < tone.size();++i) tone[i] = static_cast<float>(std::sin(6.283185307179586 * 1000.0 * static_cast<double>(i) / 48000.0));
+    const auto db = spectrum_db(tone,48000.0,48);
+    const auto loudest = std::max_element(db.begin(),db.end()) - db.begin();
+    assert(loudest == static_cast<long>(48.0 * std::log(1000.0 / 40.0) / std::log(400.0)));
+    (void)loudest;
+}
+void draw_settings(Screen& screen,const Rect& bounds,const SettingsMenu& menu,const Config& config) {
+    if(menu.fields.empty()) return;
+    const Rect inner = draw_panel(screen,bounds,bounds.rows - 2,std::min(bounds.cols - 4,78),"Settings",config);
+    const Rgb panel = panel_rgb(config),white{255,255,255},bar = mix_rgb(accent_rgb(config),base_rgb(config),0.30);
+    const CellStyle key = with_bg(rgb_style({config.context_r,config.context_g,config.context_b}),panel),value = with_bg(rgb_style({config.focus_r,config.focus_g,config.focus_b}),panel),picked = with_bg(rgb_style(white,true),bar);
+    const int list_rows = std::max(1,inner.rows - 3),count = static_cast<int>(menu.fields.size());
+    const int first = std::clamp(menu.selected - list_rows / 2,0,std::max(0,count - list_rows));
+    for(int i = 0;i < list_rows && first + i < count;++i) {
+        const ConfigField& field = *menu.fields[static_cast<size_t>(first + i)];
+        const bool selected = first + i == menu.selected;
+        const int row = inner.top + i;
+        if(selected) for(int x = inner.left - 1;x <= inner.left + inner.cols;++x) screen.put(row,x," ",picked);
+        draw_text(screen,row,inner.left,field.key,selected ? picked : key,inner.cols / 2);
+        const std::string shown = "‹ " + config_value_text(config,field) + " ›";
+        const int width = std::min(text_cell_width(shown),inner.cols / 2);
+        draw_text(screen,row,inner.left + inner.cols - width,shown,selected ? picked : value,width);
+    }
+    const ConfigField& field = *menu.fields[static_cast<size_t>(menu.selected)];
+    std::ostringstream help;
+    if(*field.description) help << field.description;
+    else if(*field.choices) help << "Options: " << field.choices;
+    else if(!std::holds_alternative<bool Config::*>(field.member)) help << "Range " << field.minimum << " to " << field.maximum;
+    help << "   (" << menu.selected + 1 << '/' << count << ')';
+    draw_text(screen,inner.top + inner.rows - 2,inner.left,help.str(),key,inner.cols);
+    draw_text(screen,inner.top + inner.rows - 1,inner.left,"↑↓ PgUp PgDn select   ←→ Enter change   d default   Esc save & close",with_bg(rgb_style(accent_rgb(config)),panel),inner.cols);
+}
+void draw_help(Screen& screen,const Rect& bounds,const Config& config) {
+    static const std::pair<const char*,const char*> keys[] = {
+        {"Space","Play / pause"},{"← →","Seek back / forward"},{"n  p","Next / previous track"},{"s  r","Toggle shuffle / repeat"},
+        {"↑ ↓","Scroll the lyric list"},{"[  ]","Show lyrics 50 ms later / earlier"},{"v","Next view: list, focus, compact"},
+        {"f","Modern / classic look"},{"t","Next color theme"},{"o","Settings"},{"q","Quit"}};
+    const Rect inner = draw_panel(screen,bounds,static_cast<int>(std::size(keys)) + 4,54,"Keys",config);
+    const Rgb panel = panel_rgb(config);
+    for(size_t i = 0;i < std::size(keys) && static_cast<int>(i) + 1 < inner.rows;++i) {
+        const int row = inner.top + 1 + static_cast<int>(i);
+        draw_text(screen,row,inner.left + 1,keys[i].first,with_bg(rgb_style(accent_rgb(config),true),panel),8);
+        draw_text(screen,row,inner.left + 10,keys[i].second,with_bg(rgb_style({config.focus_r,config.focus_g,config.focus_b}),panel),inner.cols - 11);
+    }
+}
+struct ThemePreset { const char* name; Rgb focus,context,accent,transition; };
+const std::array<ThemePreset,7> kThemes{{
+    {"Violet",{245,240,255},{150,140,180},{140,92,255},{200,150,255}},
+    {"Classic",{255,255,255},{145,145,145},{170,170,190},{255,185,110}},
+    {"Ocean",{225,245,255},{110,150,175},{40,170,235},{120,220,255}},
+    {"Sunset",{255,238,222},{180,138,120},{255,112,80},{255,190,110}},
+    {"Forest",{228,255,232},{120,160,128},{70,200,120},{180,240,140}},
+    {"Rose",{255,232,240},{175,130,150},{240,90,150},{255,160,200}},
+    {"Mono",{235,235,235},{120,120,120},{200,200,200},{255,255,255}}}};
+const char* apply_next_theme(Config& c) {
+    int current = -1;
+    for(size_t i = 0;i < kThemes.size();++i) if(kThemes[i].accent == accent_rgb(c) && kThemes[i].focus == Rgb{c.focus_r,c.focus_g,c.focus_b}) current = static_cast<int>(i);
+    const ThemePreset& t = kThemes[static_cast<size_t>(current + 1) % kThemes.size()];
+    auto set = [](int& r,int& g,int& b,const Rgb& v) { r = v[0]; g = v[1]; b = v[2]; };
+    set(c.focus_r,c.focus_g,c.focus_b,t.focus);
+    set(c.context_r,c.context_g,c.context_b,t.context);
+    set(c.accent_r,c.accent_g,c.accent_b,t.accent);
+    set(c.transition_r,c.transition_g,c.transition_b,t.transition);
+    set(c.concurrent_r,c.concurrent_g,c.concurrent_b,mix_rgb(t.focus,t.accent,0.2));
+    set(c.background_vocal_r,c.background_vocal_g,c.background_vocal_b,mix_rgb(t.context,t.accent,0.25));
+    set(c.waiting_r,c.waiting_g,c.waiting_b,mix_rgb(t.accent,t.focus,0.4));
+    set(c.status_r,c.status_g,c.status_b,t.context);
+    return t.name;
+}
+enum Key : int { KeyNone = 0,KeyUp = 1000,KeyDown,KeyLeft,KeyRight,KeyPageUp,KeyPageDown,KeyHome,KeyEnd,KeyEnter,KeyEscape };
+// Non-blocking keyboard reader; restores the console/tty mode on exit.
+class KeyReader {
+public:
+    KeyReader() {
+#ifdef _WIN32
+        in_ = GetStdHandle(STD_INPUT_HANDLE);
+        ok_ = in_ != INVALID_HANDLE_VALUE && GetConsoleMode(in_,&old_);
+        // Plain key events: no line buffering, echo, mouse or VT input; Ctrl+C still raises SIGINT.
+        if(ok_) SetConsoleMode(in_,(old_ & ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS | ENABLE_PROCESSED_INPUT);
+#else
+        ok_ = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO,&old_) == 0;
+        if(ok_) { termios raw = old_; raw.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO); raw.c_cc[VMIN] = 0; raw.c_cc[VTIME] = 0; tcsetattr(STDIN_FILENO,TCSANOW,&raw); }
+#endif
+    }
+    ~KeyReader() {
+#ifdef _WIN32
+        if(ok_) SetConsoleMode(in_,old_);
+#else
+        if(ok_) tcsetattr(STDIN_FILENO,TCSANOW,&old_);
+#endif
+    }
+    std::vector<int> poll() {
+        std::vector<int> keys;
+        if(!ok_) return keys;
+#ifdef _WIN32
+        DWORD pending = 0;
+        while(GetNumberOfConsoleInputEvents(in_,&pending) && pending > 0) {
+            INPUT_RECORD record{}; DWORD read = 0;
+            if(!ReadConsoleInputW(in_,&record,1,&read) || read == 0) break;
+            if(record.EventType != KEY_EVENT || !record.Event.KeyEvent.bKeyDown) continue;
+            const auto& k = record.Event.KeyEvent;
+            int key = KeyNone;
+            switch(k.wVirtualKeyCode) {
+                case VK_UP: key = KeyUp; break; case VK_DOWN: key = KeyDown; break; case VK_LEFT: key = KeyLeft; break; case VK_RIGHT: key = KeyRight; break;
+                case VK_PRIOR: key = KeyPageUp; break; case VK_NEXT: key = KeyPageDown; break; case VK_HOME: key = KeyHome; break; case VK_END: key = KeyEnd; break;
+                case VK_RETURN: key = KeyEnter; break; case VK_ESCAPE: key = KeyEscape; break;
+                default: if(k.uChar.UnicodeChar >= 32 && k.uChar.UnicodeChar < 127) key = k.uChar.UnicodeChar;
+            }
+            for(WORD i = 0;key != KeyNone && i < std::max<WORD>(1,k.wRepeatCount);++i) keys.push_back(key);
+        }
+#else
+        char buffer[64];
+        const ssize_t count = read(STDIN_FILENO,buffer,sizeof(buffer));
+        for(ssize_t i = 0;i < count;++i) {
+            const char c = buffer[i];
+            if(c == '\x1b' && i + 2 < count && (buffer[i + 1] == '[' || buffer[i + 1] == 'O')) {
+                const char f = buffer[i + 2];
+                i += 2;
+                if(f >= '0' && f <= '9' && i + 1 < count && buffer[i + 1] == '~') { ++i; keys.push_back(f == '5' ? KeyPageUp : f == '6' ? KeyPageDown : f == '1' || f == '7' ? KeyHome : f == '4' || f == '8' ? KeyEnd : KeyNone); }
+                else keys.push_back(f == 'A' ? KeyUp : f == 'B' ? KeyDown : f == 'C' ? KeyRight : f == 'D' ? KeyLeft : f == 'H' ? KeyHome : f == 'F' ? KeyEnd : KeyNone);
+            } else if(c == '\x1b') keys.push_back(KeyEscape);
+            else if(c == '\r' || c == '\n') keys.push_back(KeyEnter);
+            else if(c >= 32 && c < 127) keys.push_back(c);
+        }
+#endif
+        return keys;
+    }
+private:
+    bool ok_ = false;
+#ifdef _WIN32
+    HANDLE in_ = INVALID_HANDLE_VALUE;
+    DWORD old_ = 0;
+#else
+    termios old_{};
+#endif
+};
 int run_frontend(int argc,char** argv) {
     std::ios::sync_with_stdio(false);
+#ifndef NDEBUG
+    self_check_settings();
+#endif
     const std::string option = argc > 1 ? argv[1] : "";
     if(argc > 2 || (argc > 1 && option != "--help" && option != "-h" && option != "--config" && option != "--init-config" && option != "--probe" && option != "--terminal-size")) { std::cerr << "Unknown arguments. Use --help.\n"; return 2; }
     if(argc > 1 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
-        std::cout << "Cider Terminal Lyrics\n\n" "Run Cider first, then launch this program. Settings and apptoken\n" "are read from the per-user config file. If apptoken is blank and\n" "auto_authorize=true, Cider will show an authorization request.\n\n" "  --config       Print the config file path\n" "  --init-config  Create a default config if it does not exist\n" "  --probe        Test the configured Cider API connection\n" "  --terminal-size Print the currently detected terminal viewport\n";
+        std::cout << "Cider Terminal Lyrics\n\n" "Run Cider first, then launch this program. Settings and apptoken\n" "are read from the per-user config file. If apptoken is blank and\n" "auto_authorize=true, Cider will show an authorization request.\n\n" "  --config       Print the config file path\n" "  --init-config  Create a default config if it does not exist\n" "  --probe        Test the configured Cider API connection\n" "  --terminal-size Print the currently detected terminal viewport\n\n" "While running: Space play/pause, arrows seek and scroll, n/p track,\n" "v view, f look, t theme, o settings, ? all keys, q quit.\n";
         return 0;
     }
     if(option == "--terminal-size") { const TermSize size = terminal_size(); std::cout << size.cols << 'x' << size.rows << '\n'; return 0; }
@@ -1750,6 +2550,45 @@ int run_frontend(int argc,char** argv) {
     auto pending_config_size = last_config_size;
     auto pending_config_write = last_config_write;
     auto config_changed_at = Clock::now();
+    KeyReader keys;
+    SettingsMenu menu;
+    bool help_open = false;
+    std::string toast;
+    Clock::time_point toast_until{};
+    double seek_target = 0.0;
+    Clock::time_point seek_hold_until{};
+    std::vector<std::future<std::string>> actions;
+    std::unique_ptr<AudioSpectrum> spectrum;
+    std::string spectrum_source,image_key,image_payload_key,image_payload;
+    bool kitty_placed = false;
+    std::vector<float> spectrum_levels;
+    std::string art_url;
+    std::shared_ptr<const ArtImage> art;
+    std::vector<std::pair<std::string,std::future<std::shared_ptr<const ArtImage>>>> art_jobs; // finished jobs for older tracks are dropped
+    auto show_toast = [&](const std::string& text) { toast = text; toast_until = Clock::now() + std::chrono::milliseconds(1800); };
+    auto apply_live = [&](const Config& next) { config = next; config_store.update(config); presenter.configure(config); terminal.apply_config(config); render_dirty = true; };
+    auto changed_keys = [](const Config& a,const Config& b) { std::vector<std::string> out; for(const auto& field : config_schema()) if(config_value_text(a,field) != config_value_text(b,field)) out.push_back(field.key); return out; };
+    auto persist = [&](const Config& before,const std::string& done) {
+        const auto changed = changed_keys(before,config);
+        if(changed.empty()) return;
+        if(!save_config(config,config_path,changed)) { show_toast("Could not save the config file"); return; }
+        std::error_code ec;
+        last_config_write = pending_config_write = std::filesystem::last_write_time(config_path,ec);
+        last_config_size = pending_config_size = ec ? 0 : std::filesystem::file_size(config_path,ec);
+        if(!done.empty()) show_toast(done);
+    };
+    auto send = [&](const std::string& path,const std::string& body,const std::string& label) {
+        const ApiEndpoint endpoint{config.api_host,config.api_port,config.connect_timeout_ms};
+        actions.push_back(std::async(std::launch::async,[&shared,path,body,endpoint,token = config.apptoken] {
+            g_request_endpoint = endpoint;
+            auto response = http_request("POST",path,token,body.empty() ? "{}" : body); // Cider rejects empty JSON bodies
+            { std::lock_guard<std::mutex> lock(shared.mutex); shared.poll_now = true; }
+            shared.cv.notify_all();
+            if(!response) return std::string("Cider did not respond");
+            return response->status >= 200 && response->status < 300 ? std::string() : "Cider: " + api_error_message(*response);
+        }));
+        show_toast(label);
+    };
     while(g_running) {
         auto now = Clock::now();
         if(now >= next_config_check) {
@@ -1802,19 +2641,134 @@ int run_frontend(int argc,char** argv) {
         t += static_cast<double>(config.sync_offset_ms) / 1000.0;
         if(playback.duration > 0.0) t = std::clamp(t,0.0,playback.duration);
         else t = std::max(0.0,t);
+        for(auto it = actions.begin();it != actions.end();) {
+            if(it->wait_for(std::chrono::seconds(0)) != std::future_status::ready) { ++it; continue; }
+            const std::string error = it->get();
+            if(!error.empty()) show_toast(error);
+            it = actions.erase(it);
+            render_dirty = true;
+        }
+        for(const int key : keys.poll()) {
+            render_dirty = true;
+            if(menu.open) {
+                const int n = static_cast<int>(menu.fields.size());
+                if(key == KeyEscape || key == 'o' || key == 'q') { menu.open = false; persist(menu.before,"Settings saved"); }
+                else if(key == KeyUp) menu.selected = (menu.selected + n - 1) % n;
+                else if(key == KeyDown) menu.selected = (menu.selected + 1) % n;
+                else if(key == KeyPageUp) menu.selected = std::max(0,menu.selected - 10);
+                else if(key == KeyPageDown) menu.selected = std::min(n - 1,menu.selected + 10);
+                else if(key == KeyHome) menu.selected = 0;
+                else if(key == KeyEnd) menu.selected = n - 1;
+                else if(key == KeyLeft || key == KeyRight || key == KeyEnter || key == 'd') {
+                    Config next = config;
+                    const ConfigField& field = *menu.fields[static_cast<size_t>(menu.selected)];
+                    if(key == 'd') std::visit([&](auto member) { next.*member = Config{}.*member; },field.member);
+                    else adjust_field(next,field,key == KeyLeft ? -1 : 1);
+                    apply_live(next);
+                }
+                continue;
+            }
+            if(help_open) { help_open = false; continue; }
+            const Config before = config;
+            Config next = config;
+            switch(key) {
+                case 'q': case 'Q': g_running = false; break;
+                case ' ': send("/api/v2/playback/toggle","",playback.state == "playing" ? "Pause" : "Play"); break;
+                case KeyLeft: case KeyRight: {
+                    const double base = now < seek_hold_until ? seek_target : position;
+                    seek_target = std::max(0.0,base + (key == KeyLeft ? -1 : 1) * config.seek_seconds);
+                    if(playback.duration > 0.0) seek_target = std::min(seek_target,playback.duration);
+                    seek_hold_until = now + std::chrono::milliseconds(800);
+                    char body[64];
+                    std::snprintf(body,sizeof(body),"{\"position\":%.3f}",seek_target);
+                    send("/api/v2/playback/seek",body,"Seek " + clock_text(seek_target));
+                    break;
+                }
+                case 'n': send("/api/v2/playback/next","","Next track"); break;
+                case 'p': send("/api/v2/playback/previous","","Previous track"); break;
+                case 's': send("/api/v2/playback/shuffle/toggle","","Shuffle toggled"); break;
+                case 'r': send("/api/v2/playback/repeat/toggle","","Repeat toggled"); break;
+                case KeyUp: case KeyDown: case KeyPageUp: case KeyPageDown:
+                    visual_state.manual_scroll += key == KeyUp ? -1 : key == KeyDown ? 1 : key == KeyPageUp ? -5 : 5;
+                    visual_state.manual_until = now + std::chrono::seconds(4);
+                    break;
+                case '[': case ']':
+                    next.sync_offset_ms = std::clamp(next.sync_offset_ms + (key == ']' ? 50 : -50),-3000,3000);
+                    show_toast("Sync offset " + std::string(next.sync_offset_ms > 0 ? "+" : "") + std::to_string(next.sync_offset_ms) + " ms");
+                    break;
+                case 'v': next.view = next.view == "list" ? "focus" : next.view == "focus" ? "compact" : "list"; show_toast("View: " + next.view); break;
+                case 'f': next.look = next.look == "modern" ? "classic" : "modern"; show_toast("Look: " + next.look); break;
+                case 't': show_toast(std::string("Theme: ") + apply_next_theme(next)); break;
+                case 'o': case ',': menu.open = true; menu.before = config; menu.fields = editable_fields(); menu.selected = std::clamp(menu.selected,0,static_cast<int>(menu.fields.size()) - 1); break;
+                case '?': case 'h': help_open = true; break;
+                default: break;
+            }
+            if(!changed_keys(before,next).empty()) { apply_live(next); persist(before,""); }
+        }
         const std::array<bool,5> flags{playback.transition_pending,playback.end_pending,playback.time_coherent,playback.connection_lost,playback.access_denied};
         const std::array<double,2> transport{playback.duration,playback.rate};
-        const bool animated = terminal.ansi() && song_window.animated(lyrics.get(),t,config);
+        const bool sidebar = terminal.ansi() && modern_look(config,size) && sidebar_width(config,size) > 0;
+        if(sidebar && playback.artwork_url != art_url) {
+            art_url = playback.artwork_url; art.reset();
+            if(!art_url.empty()) art_jobs.emplace_back(art_url,std::async(std::launch::async,load_art,art_url));
+        }
+        for(auto it = art_jobs.begin();it != art_jobs.end();) {
+            if(it->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) { ++it; continue; }
+            auto image = it->second.get();
+            if(it->first == art_url) { art = std::move(image); render_dirty = true; }
+            it = art_jobs.erase(it);
+        }
+        if(sidebar && config.show_visualizer && (!spectrum || spectrum_source != config.visualizer_source)) { spectrum.reset(); spectrum_source = config.visualizer_source; spectrum = std::make_unique<AudioSpectrum>(spectrum_source); }
+        spectrum_levels = spectrum ? spectrum->levels() : std::vector<float>{};
+        const bool bars_moving = sidebar && config.show_visualizer && std::any_of(spectrum_levels.begin(),spectrum_levels.end(),[](float v) { return v > 0.01f; });
+        const bool ui_animating = bars_moving || visual_state.list_animating || now < toast_until + std::chrono::milliseconds(100) || now < visual_state.manual_until + std::chrono::milliseconds(100);
+        const bool animated = terminal.ansi() && (song_window.animated(lyrics.get(),t,config) || ui_animating);
         const bool unchanged = !render_dirty && t == rendered_time && generation == rendered_generation && lyrics.get() == rendered_lyrics && status == rendered_status && playback.state == rendered_state && playback.error_message == rendered_error && flags == rendered_flags && transport == rendered_transport && song_window.phase == SongWindowTransition::Phase::Visible && !animated;
         if(unchanged) { std::this_thread::sleep_for(std::chrono::milliseconds(30)); continue; }
         render_dirty = false; rendered_time = t; rendered_generation = generation; rendered_lyrics = lyrics.get(); rendered_status = status; rendered_state = playback.state; rendered_error = playback.error_message; rendered_flags = flags; rendered_transport = transport;
-        if(terminal.ansi()) { Screen frame = song_window.render(generation,lyrics.get(),t,playback,status,config,size,visual_state,now,position); if(playback.state == "paused") draw_pause_indicator(frame,config); if(playback.connection_lost) draw_centered_row(frame,size.rows,playback.error_message.empty() ? "Reconnecting to Cider…" : playback.error_message,0.9,ColorRole::Status,config); presenter.present(std::move(frame)); }
+        if(terminal.ansi()) {
+            const Rect area = content_rect(config,size);
+            Screen frame = song_window.render(generation,lyrics.get(),t,playback,status,config,{area.cols,area.rows},visual_state,now,position);
+            const std::string lost = playback.error_message.empty() ? "Reconnecting to Cider…" : playback.error_message;
+            const std::string active_toast = now < toast_until ? toast : playback.connection_lost ? lost : std::string();
+            const std::string art_mode = effective_art_mode(config);
+            Rect art_rect{0,0,0,0};
+            if(modern_look(config,size)) { const Screen content = std::move(frame); frame = Screen(size.cols,size.rows); draw_modern_chrome(frame,content,area,playback,position,active_toast,art.get(),art_mode,art_rect,spectrum_levels,config); }
+            else {
+                if(playback.state == "paused") draw_pause_indicator(frame,config);
+                if(playback.connection_lost) draw_centered_row(frame,size.rows,lost,0.9,ColorRole::Status,config);
+                if(now < toast_until) draw_centered_row(frame,1,toast,0.9,ColorRole::Status,config);
+            }
+            const Rect overlay_bounds = modern_look(config,size) ? Rect{1,area.left - 1,size.rows,size.cols - area.left + 2} : Rect{1,1,size.rows,size.cols};
+            if(menu.open) draw_settings(frame,overlay_bounds,menu,config);
+            else if(help_open) draw_help(frame,overlay_bounds,config);
+            const bool show_image = art_rect.rows > 0;
+            std::ostringstream key;
+            if(show_image) key << art_mode << ':' << art.get() << ':' << art_rect.top << ',' << art_rect.left << ',' << art_rect.rows << ',' << art_rect.cols;
+            // A sixel image only disappears when its cells are rewritten; blank cells would never be, so repaint everything once.
+            if(!image_key.empty() && key.str() != image_key && !kitty_placed) presenter.invalidate();
+            const bool redraw_image = show_image && (key.str() != image_key || presenter.changed_in(frame,art_rect.top,art_rect.left,art_rect.rows,art_rect.cols));
+            // kitty images float above text and survive cell writes, so remove before anything moves or covers them.
+            if(kitty_placed && (key.str() != image_key || redraw_image)) { std::cout << kitty_delete(); kitty_placed = false; }
+            presenter.present(std::move(frame));
+            if(redraw_image) {
+                if(key.str() != image_payload_key) {
+                    // Windows Terminal maps sixel pixels to cells at 10x20 per cell (VT340 geometry), whatever the font.
+                    image_payload = art_mode == "kitty" ? kitty_place(art->png,art_rect.cols,art_rect.rows) : sixel_encode(*art,art_rect.cols * 10,art_rect.rows * 20);
+                    image_payload_key = key.str();
+                }
+                std::cout << "\x1b[" << art_rect.top << ';' << art_rect.left << 'H' << image_payload << std::flush;
+                kitty_placed = art_mode == "kitty";
+            }
+            image_key = key.str();
+        }
         else { static std::string last_plain_track,last_plain_status,last_plain_error; static bool was_paused = false; if(playback.connection_lost && playback.error_message != last_plain_error) std::cout << terminal_text(playback.error_message) << '\n'; last_plain_error = playback.connection_lost ? playback.error_message : ""; if(!lyrics && status != last_plain_status) { plain_last_index = -1000; last_plain_status = status; } const std::string track = playback_track_key(playback); if(track != last_plain_track) { plain_last_index = -1000; last_plain_track = track; } if(playback.state == "paused" && !was_paused) std::cout << "⏸ Paused\n" << std::flush; if(playback.state == "playing" && was_paused) std::cout << "▶ Playing\n" << std::flush; was_paused = playback.state == "paused"; if(!playback.transition_pending && playback.time_coherent) render_plain_change(lyrics.get(),t,plain_last_index,status); else if(!lyrics) render_plain_change(nullptr,t,plain_last_index,status); }
         const int active_fps = (animated || playback.state != "paused") ? config.fps : std::min(config.fps,15);
         const auto frame_duration = std::chrono::microseconds(1000000 / std::max(1,active_fps));
         next_frame = std::max(next_frame + frame_duration,Clock::now());
         std::this_thread::sleep_until(next_frame);
     }
+    if(kitty_placed) std::cout << kitty_delete() << std::flush;
     shared.cv.notify_all();
 
     return 0;

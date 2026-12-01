@@ -55,6 +55,21 @@ X(bool,auto_authorize,true,0,0,"","",false) \
 X(std::string,api_host,"localhost",0,0,"Loopback only: localhost, 127.x.x.x or ::1; use a local secure tunnel for remote Cider","",false) \
 X(int,api_port,10767,1,65535,"","",false) \
 X(int,connect_timeout_ms,5000,500,30000,"","",false) \
+X(std::string,look,"modern",0,0,"modern draws a framed player with track info and key hints; classic is the original full-screen view","modern|classic",false) \
+X(std::string,view,"list",0,0,"list scrolls through the song; focus shows the current line in big letters; compact is focus without the big font","list|focus|compact",false) \
+X(std::string,list_alignment,"left",0,0,"","left|center",false) \
+X(double,list_scroll_seconds,0.45,0.0,2.0,"How long the list view glides to the next line; 0 jumps instantly","",false) \
+X(double,karaoke_glow,0.65,0.0,1.0,"Accent glow on the letters being sung right now; 0 disables it","",false) \
+X(double,karaoke_glow_fade_seconds,0.35,0.05,2.0,"","",false) \
+X(bool,show_sidebar,true,0,0,"Modern look: track info panel on the left","",false) \
+X(bool,show_visualizer,true,0,0,"Modern look: audio visualizer in the sidebar","",false) \
+X(std::string,visualizer_source,"cider",0,0,"cider listens to Cider only (Windows 10 2004+); system listens to everything on the default output. Linux always uses the PulseAudio/PipeWire monitor via parec","cider|system",false) \
+X(std::string,album_art,"auto",0,0,"Modern look: cover art. auto picks kitty (kitty, WezTerm, Ghostty), sixel (Windows Terminal) or half-block pixels; sixel and blocks need Windows","auto|kitty|sixel|blocks|off",false) \
+X(bool,show_key_hints,true,0,0,"Modern look: key hints at the bottom","",false) \
+X(int,seek_seconds,5,1,60,"Left and right arrow seek step","",false) \
+X(int,accent_r,140,0,255,"Accent color for the frame, highlight bar and glow","",false) \
+X(int,accent_g,92,0,255,"","",false) \
+X(int,accent_b,255,0,255,"","",false) \
 X(int,fps,60,30,144,"","",false) \
 X(double,fade_seconds,0.20,0.03,2.0,"","",false) \
 X(double,letter_fade_seconds,0.11,0.02,0.6,"","",false) \
@@ -247,6 +262,7 @@ struct Playback {
     std::string name;
     std::string artist;
     std::string album;
+    std::string artwork_url;
     double observation_rtt = -1.0;
     Clock::time_point observed_at{};
     Clock::time_point motion_until{};
@@ -284,6 +300,7 @@ struct SharedRuntime {
     std::string candidate_lyrics_signature;
     int candidate_lyrics_samples = 0;
     Clock::time_point last_track_change = Clock::now() - std::chrono::hours(1);
+    bool poll_now = false;
 };
 extern std::atomic<bool> g_running;
 extern thread_local std::string g_http_error;
@@ -292,7 +309,12 @@ std::string trim(std::string s);
 std::string lower_ascii(std::string s);
 std::filesystem::path config_file_path();
 void clamp_config(Config& c);
-bool save_config(const Config& c,const std::filesystem::path& path,bool token_only = false,const std::string& expected_token = {});
+using ConfigMember = std::variant<int Config::*,double Config::*,bool Config::*,std::string Config::*>;
+struct ConfigField { const char* key; ConfigMember member; double minimum,maximum; const char* description; const char* choices; bool allow_zero; };
+const std::vector<ConfigField>& config_schema();
+std::string config_value_text(const Config& c,const ConfigField& field);
+// keys empty: create the file only if missing; otherwise rewrite just those keys in place, keeping comments.
+bool save_config(const Config& c,const std::filesystem::path& path,const std::vector<std::string>& keys = {},const std::string& expected_token = {});
 Config load_config(const std::filesystem::path& path,bool create_if_missing = true,const Config* fallback = nullptr);
 void set_api_endpoint(const Config& c);
 std::optional<HttpResponse> http_request(const std::string& method,const std::string& path,const std::string& token = {},const std::string& body = {},int timeout_ms = -1,const std::function<bool()>& cancelled = {});
@@ -304,6 +326,7 @@ void normalize_line_timings(Lyrics& lyrics,double duration,bool estimate_unsynce
 std::vector<std::string> utf8_units(const std::string& s);
 std::vector<TimedGlyph> build_glyph_schedule(const LyricLine& line);
 std::string playback_track_key(const Playback& p);
+double sync_decay_seconds(double correction,double rate,const Config& config);
 double playback_position(const Playback& playback,Clock::time_point sample,Clock::time_point now,double correction,const Config& config);
 bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sample,double round_trip,const Config& config);
 void playback_worker(SharedRuntime& shared,ConfigStore& configs);
@@ -378,8 +401,6 @@ std::filesystem::path config_file_path() {
     throw std::runtime_error("Cannot determine a per-user config directory; set an absolute HOME/XDG_CONFIG_HOME or APPDATA/USERPROFILE");
 #endif
 }
-using ConfigMember = std::variant<int Config::*,double Config::*,bool Config::*,std::string Config::*>;
-struct ConfigField { const char* key; ConfigMember member; double minimum,maximum; const char* description; const char* choices; bool allow_zero; };
 const std::vector<ConfigField>& config_schema() {
     static const std::vector<ConfigField> fields{
 #define CIDER_CONFIG_SCHEMA(type,name,value,low,high,description,choices,zero) {#name,&Config::name,low,high,description,choices,zero},
@@ -394,6 +415,11 @@ void clamp_config(Config& c) {
         if constexpr(std::is_same_v<T,int> || std::is_same_v<T,double>) { if(!(field.allow_zero && c.*member == 0)) c.*member = static_cast<T>(std::clamp(static_cast<double>(c.*member),field.minimum,field.maximum)); }
     },field.member);
 }
+std::string config_value_text(const Config& c,const ConfigField& field) {
+    std::ostringstream out;
+    std::visit([&](auto member) { using T = std::decay_t<decltype(c.*member)>; if constexpr(std::is_same_v<T,bool>) out << (c.*member ? "true" : "false"); else out << c.*member; },field.member);
+    return out.str();
+}
 std::string serialize_config(const Config& c) {
     std::ostringstream out;
     out << "# Cider Terminal Lyrics configuration\n# Edit atomically to avoid applying partial saves.\n# All RGB channels accept 0-255.\n";
@@ -401,13 +427,11 @@ std::string serialize_config(const Config& c) {
         if(*field.description) out << "# " << field.description << '\n';
         if(*field.choices) out << "# " << field.choices << '\n';
         if((std::holds_alternative<int Config::*>(field.member) || std::holds_alternative<double Config::*>(field.member)) && field.maximum != 255) out << "# Range: " << field.minimum << ".." << field.maximum << (field.allow_zero ? "; 0 inherits the main scale" : "") << '\n';
-        out << field.key << '=';
-        std::visit([&](auto member) { using T = std::decay_t<decltype(c.*member)>; if constexpr(std::is_same_v<T,bool>) out << (c.*member ? "true" : "false"); else out << c.*member; },field.member);
-        out << '\n';
+        out << field.key << '=' << config_value_text(c,field) << '\n';
     }
     return out.str();
 }
-bool save_config(const Config& c,const std::filesystem::path& path,bool token_only,const std::string& expected_token) {
+bool save_config(const Config& c,const std::filesystem::path& path,const std::vector<std::string>& keys,const std::string& expected_token) {
     if(!path.is_absolute()) return false;
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(),ec);
@@ -429,7 +453,8 @@ bool save_config(const Config& c,const std::filesystem::path& path,bool token_on
 #endif
     const bool exists = std::filesystem::exists(path,ec);
     if(ec) return false;
-    if(exists && !token_only) return true;
+    if(exists && keys.empty()) return true;
+    auto line_for = [&](const std::string& key) { const auto field = std::find_if(config_schema().begin(),config_schema().end(),[&](const ConfigField& item){return key == item.key;}); return field == config_schema().end() ? std::string{} : key + "=" + config_value_text(c,*field); };
     std::string content;
     if(exists) {
         const auto size = std::filesystem::file_size(path,ec);
@@ -439,18 +464,23 @@ bool save_config(const Config& c,const std::filesystem::path& path,bool token_on
         std::string original((std::istreambuf_iterator<char>(input)),{});
         if(input.bad() || original.size() > 1024 * 1024) return false;
         size_t position = 0;
-        bool found = false;
+        std::set<std::string> found;
         while(position < original.size()) {
             const size_t end = original.find('\n',position),count = end == std::string::npos ? original.size() - position : end - position + 1;
             const std::string line = original.substr(position,count); const size_t eq = line.find('=');
             const size_t prefix = position == 0 && line.compare(0,3,"\xEF\xBB\xBF") == 0 ? 3 : 0;
-            if(eq != std::string::npos && eq >= prefix && lower_ascii(trim(line.substr(prefix,eq - prefix))) == "apptoken") {
-                if(found || trim(line.substr(eq + 1)) != expected_token) return false;
-                content += line.substr(0,prefix) + "apptoken=" + c.apptoken + (line.find("\r\n") != std::string::npos ? "\r\n" : "\n"); found = true;
+            const std::string key = eq != std::string::npos && eq >= prefix ? lower_ascii(trim(line.substr(prefix,eq - prefix))) : std::string{};
+            if(std::find(keys.begin(),keys.end(),key) != keys.end()) {
+                if(!found.insert(key).second || (key == "apptoken" && trim(line.substr(eq + 1)) != expected_token)) return false;
+                content += line.substr(0,prefix) + line_for(key) + (line.find("\r\n") != std::string::npos ? "\r\n" : "\n");
             } else content += line;
             position += count;
         }
-        if(!found) { if(!expected_token.empty()) return false; if(!content.empty() && content.back() != '\n') content += '\n'; content += "apptoken=" + c.apptoken + '\n'; }
+        for(const auto& key : keys) if(!found.count(key)) {
+            if(key == "apptoken" && !expected_token.empty()) return false;
+            if(!content.empty() && content.back() != '\n') content += '\n';
+            content += line_for(key) + '\n';
+        }
     } else content = serialize_config(c);
     static std::atomic<unsigned long> sequence{0};
     auto temporary = path; temporary += ".tmp." + std::to_string(process_id) + "." + std::to_string(sequence.fetch_add(1));
@@ -1178,6 +1208,8 @@ PlaybackFetch fetch_playback(const std::string& token) {
     p.name = get_string(now_playing,"name");
     p.artist = get_string(now_playing,"artistName");
     p.album = get_string(now_playing,"albumName");
+    p.artwork_url = get_string(now_playing ? now_playing->get("artwork") : nullptr,"url");
+    for(const char* placeholder : {"{w}","{h}"}) for(size_t at;(at = p.artwork_url.find(placeholder)) != std::string::npos;) p.artwork_url.replace(at,3,"300");
     const Json* time = data->get("time");
     auto current = number_from_any(time,{"currentTime"});
     if(!current && !(playback_track_key(p).empty() && (lower_ascii(p.state) == "stopped" || lower_ascii(p.state) == "stop"))) return {std::nullopt,PlaybackFailure::InvalidResponse,"Invalid Cider playback response"};
@@ -1262,7 +1294,7 @@ std::optional<std::string> ensure_token(Config& config,const std::filesystem::pa
     if(!requested) return std::nullopt;
     const std::string previous_token = config.apptoken;
     config.apptoken = *requested;
-    if(!save_config(config,config_path,true,previous_token)) { std::cerr << "Could not safely save token: the config changed or the write failed.\n"; return std::nullopt; }
+    if(!save_config(config,config_path,{"apptoken"},previous_token)) { std::cerr << "Could not safely save token: the config changed or the write failed.\n"; return std::nullopt; }
     std::cerr << "Saved the Cider apptoken to:\n" << config_path.string() << "\n";
     return requested;
 }
@@ -1290,6 +1322,11 @@ void sleep_interruptibly_until(Clock::time_point target) {
         else std::this_thread::sleep_until(target);
     }
 }
+// How long a clock correction takes to fade in. Cider's reported time jitters by tens of ms per poll, so a short
+// time constant made the lyric clock run 0.6x-1.4x speed between polls and the sung letter stuttered.
+double sync_decay_seconds(double correction,double rate,const Config& config) {
+    return std::max(0.6 / config.sync_correction,std::abs(correction) / std::max(0.000001,rate * 0.25));
+}
 double playback_position(const Playback& playback,Clock::time_point sample,Clock::time_point now,double correction,const Config& config) {
     double elapsed = std::max(0.0,std::chrono::duration<double>(now - sample).count());
     if(playback.connection_lost) elapsed = 0.0;
@@ -1297,7 +1334,7 @@ double playback_position(const Playback& playback,Clock::time_point sample,Clock
     if(coasting) elapsed = std::min(elapsed,std::max(0.0,std::chrono::duration<double>(playback.motion_until - sample).count()));
     double position = playback.current;
     if(playback.state == "playing" || coasting) {
-        const double decay = std::max(0.08 / config.sync_correction,std::abs(correction) / std::max(0.000001,playback.rate * 0.5));
+        const double decay = sync_decay_seconds(correction,playback.rate,config);
         position += elapsed * playback.rate + correction * std::exp(-elapsed / decay);
     }
     return playback.duration > 0.0 ? std::clamp(position,0.0,playback.duration) : std::max(0.0,position);
@@ -1306,7 +1343,7 @@ bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sam
     if(fetched.state == "playing" && fetched.rate <= 0.0) fetched.rate = 1.0;
     const double previous_position = playback_position(shared.playback,shared.playback_sample_time,sample,shared.clock_correction,config);
     if(fetched.state != "stopped" && playback_track_key(fetched).empty() && !shared.track_key.empty()) {
-        fetched.track_id = shared.playback.track_id; fetched.name = shared.playback.name; fetched.artist = shared.playback.artist; fetched.album = shared.playback.album;
+        fetched.track_id = shared.playback.track_id; fetched.name = shared.playback.name; fetched.artist = shared.playback.artist; fetched.album = shared.playback.album; fetched.artwork_url = shared.playback.artwork_url;
     }
     std::string key = playback_track_key(fetched);
     const bool same_metadata = !fetched.name.empty() && !fetched.artist.empty() && fetched.name == shared.playback.name && fetched.artist == shared.playback.artist && fetched.album == shared.playback.album && std::abs(fetched.duration - shared.playback.duration) < 1.0;
@@ -1357,6 +1394,11 @@ bool apply_playback(SharedRuntime& shared,Playback fetched,Clock::time_point sam
     if(repeated) { shared.playback.duration = fetched.duration; shared.playback.observed_at = sample; shared.playback.motion_until = fetched.motion_until; shared.playback.time_coherent = fetched.time_coherent; shared.playback.end_pending = false; shared.playback.connection_lost = false; shared.playback.error_message.clear(); return was_pending; }
     shared.last_raw_position = raw_position;
     if(fetched.state == "playing" && config.sync_sample_point == "midpoint") fetched.current += std::clamp(fetched.observation_rtt >= 0.0 ? fetched.observation_rtt : round_trip,0.0,static_cast<double>(config.sync_max_rtt_ms) / 1000.0) * 0.5 * fetched.rate;
+    // Cider's currentTime advances only about once a second and is not refreshed on pause, resume or while paused, so
+    // then it can be up to ~1 s stale. Keep our running clock (frozen where the lyrics are shown, so a pause never steps
+    // back); a larger difference is a real seek and is taken as reported.
+    const bool transport = (shared.playback.state == "playing" || shared.playback.state == "paused") && (fetched.state == "playing" || fetched.state == "paused");
+    if(!track_changed && !reset && shared.playback.time_coherent && transport && (state_changed || fetched.state == "paused") && fetched.current <= previous_position + 0.25 && fetched.current >= previous_position - 1.5) fetched.current = previous_position;
     const double error = previous_position - fetched.current;
     shared.clock_correction = 0.0;
     if(!track_changed && state_changed && !reset && !config.sync_resync_on_state_change && std::abs(error) * 1000.0 < config.sync_seek_threshold_ms) fetched.current = previous_position;
@@ -1405,7 +1447,8 @@ void playback_worker(SharedRuntime& shared,ConfigStore& configs) {
         failures = fetched ? 0 : std::min(5u,failures + 1);
         const int interval = failures ? std::min(5000,200 * (1 << (failures - 1))) + static_cast<int>(Clock::now().time_since_epoch().count() % 37) : fast ? std::min(config.track_change_poll_ms,config.sync_poll_ms) : std::min(config.playback_poll_ms,std::max(config.sync_poll_ms,fetched->state == "paused" ? 300 : 150));
         std::unique_lock<std::mutex> wait_lock(shared.mutex);
-        shared.cv.wait_until(wait_lock,start + std::chrono::milliseconds(interval),[&] { const auto current = configs.snapshot(); return !g_running || current.api_host != config.api_host || current.api_port != config.api_port || current.apptoken != config.apptoken; });
+        shared.cv.wait_until(wait_lock,start + std::chrono::milliseconds(interval),[&] { const auto current = configs.snapshot(); return !g_running || shared.poll_now || current.api_host != config.api_host || current.api_port != config.api_port || current.apptoken != config.apptoken; });
+        shared.poll_now = false;
     }
 }
 bool accept_lyrics(SharedRuntime& shared,Lyrics lyrics,const Config& config) {
