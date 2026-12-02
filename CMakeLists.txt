@@ -1,6 +1,18 @@
 cmake_minimum_required(VERSION 3.16)
 project(cider_terminal_lyrics VERSION 3.7.2 LANGUAGES CXX)
-add_executable(cider-lyrics src/main.cpp src/backend.cpp src/frontend.cpp)
+add_executable(cider-lyrics
+    src/main.cpp
+    src/app.cpp
+    src/cider.cpp
+    src/config.cpp
+    src/font.cpp
+    src/http.cpp
+    src/json.cpp
+    src/media.cpp
+    src/render.cpp
+    src/terminal.cpp
+    src/text.cpp
+    src/ui.cpp)
 target_compile_features(cider-lyrics PRIVATE cxx_std_17)
 find_package(Threads REQUIRED)
 target_link_libraries(cider-lyrics PRIVATE Threads::Threads)

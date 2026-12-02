@@ -1,0 +1,1389 @@
+// Draws the lyrics. Everything here draws into a Screen and never writes to the terminal by itself.
+#include "render.hpp"
+#include "font.hpp"
+#include <cassert>
+
+namespace cider {
+
+double smoothstep(double x) {
+    x = std::clamp(x, 0.0, 1.0);
+    return x * x * (3.0 - 2.0 * x);
+}
+double smootherstep(double x) {
+    x = std::clamp(x, 0.0, 1.0);
+    return x * x * x * (x * (x * 6.0 - 15.0) + 10.0);
+}
+double transition_ease(double x, const std::string& mode) {
+    x = std::clamp(x, 0.0, 1.0);
+    if (mode == "linear") return x;
+    if (mode == "smoothstep") return smoothstep(x);
+    if (mode == "smootherstep") return smootherstep(x);
+    if (mode == "ease_out_cubic") {
+        const double q = 1.0 - x;
+        return 1.0 - q * q * q;
+    }
+    if (mode == "ease_out_quint") {
+        const double q = 1.0 - x;
+        return 1.0 - q * q * q * q * q;
+    }
+    return x < 0.5 ? 4.0 * x * x * x : 1.0 - std::pow(-2.0 * x + 2.0, 3.0) / 2.0;
+}
+std::array<int, 3> role_color(ColorRole role, const Config& config) {
+    switch (role) {
+        case ColorRole::Focus: return {config.focus_r, config.focus_g, config.focus_b};
+        case ColorRole::Context: return {config.context_r, config.context_g, config.context_b};
+        case ColorRole::Concurrent: return {config.concurrent_r, config.concurrent_g, config.concurrent_b};
+        case ColorRole::BackgroundVocal:
+            return {config.background_vocal_r, config.background_vocal_g, config.background_vocal_b};
+        case ColorRole::Waiting: return {config.waiting_r, config.waiting_g, config.waiting_b};
+        case ColorRole::Transition: return {config.transition_r, config.transition_g, config.transition_b};
+        case ColorRole::Status: return {config.status_r, config.status_g, config.status_b};
+    }
+    return {255, 255, 255};
+}
+CellStyle style_for_alpha(double alpha, ColorRole role, const Config& config) {
+    alpha = std::clamp(alpha, 0.0, 1.0);
+    const int steps = std::max(2, config.color_steps);
+    alpha = std::round(alpha * (steps - 1)) / static_cast<double>(steps - 1);
+    const auto rgb = role_color(role, config);
+    CellStyle s;
+    s.r = static_cast<int>(
+        std::lround(rgb[0] * alpha + (config.use_terminal_background ? 0 : config.background_r) * (1.0 - alpha)));
+    s.g = static_cast<int>(
+        std::lround(rgb[1] * alpha + (config.use_terminal_background ? 0 : config.background_g) * (1.0 - alpha)));
+    s.b = static_cast<int>(
+        std::lround(rgb[2] * alpha + (config.use_terminal_background ? 0 : config.background_b) * (1.0 - alpha)));
+    // If bold turned on halfway through a fade the current letter would pop, so it turns on early.
+    s.bold = config.bold_text && (role == ColorRole::Focus || role == ColorRole::Concurrent) && alpha > 0.2;
+    return s;
+}
+// Gives the letter that is being sung a glow in the accent colour.
+double karaoke_amount(const LyricLine& line, const TimedGlyph& glyph, double t, const Config& config) {
+    if (config.karaoke_glow <= 0.0 || !config.letter_by_letter || line.glyphs_are_uniform) return 0.0;
+    const double since = t - glyph.onset, hold = std::max(0.08, glyph.duration);
+    if (since < 0.0) return 0.0;
+    return config.karaoke_glow * smootherstep(since / 0.10) *
+           (1.0 - smootherstep((since - hold) / config.karaoke_glow_fade_seconds));
+}
+CellStyle glow_style(CellStyle s, double amount, const Config& config) {
+    if (amount <= 0.004) return s;
+    const double level = std::max({s.r, s.g, s.b}) / 255.0;
+    const Rgb glow = mix_rgb(accent_rgb(config), {255, 255, 255}, 0.35);
+    const Rgb out = mix_rgb(
+        {s.r, s.g, s.b},
+        {static_cast<int>(glow[0] * level), static_cast<int>(glow[1] * level), static_cast<int>(glow[2] * level)},
+        amount);
+    s.r = out[0];
+    s.g = out[1];
+    s.b = out[2];
+    return s;
+}
+std::string selected_song_style(const Config& config) {
+    std::string style =
+        config.song_transition_style == "match" ? config.line_transition_style : config.song_transition_style;
+    if (style == "burst") style = "explode";
+    if (style == "wave") style = "ripple";
+    return style;
+}
+// Fades a whole frame in or out for the song change animation.
+Screen animate_window_frame(const Screen& source, double progress, bool incoming, const Config& config) {
+    Screen result(source.cols(), source.rows());
+    const double p = transition_ease(std::clamp(progress, 0.0, 1.0), "ease_out_cubic");
+    const std::string style = selected_song_style(config);
+    if (style == "none") return incoming ? source : result;
+    if (incoming && p >= 1.0) return source;
+    if (!incoming && p <= 0.0) return source;
+    if ((incoming && p <= 0.0) || (!incoming && p >= 1.0)) return result;
+    for (int row = 1; row <= source.rows(); ++row)
+        for (int col = 1; col <= source.cols(); ++col) {
+            const Cell& cell = source.at(row, col);
+            if (cell.glyph.empty() || (cell.glyph == " " && !cell.style.has_bg) || cell.continuation) continue;
+            const double nx = (col - 0.5) / source.cols(), ny = (row - 0.5) / source.rows();
+            double coverage = p;
+            if (style == "explode" || style == "grow" || style == "ripple" || style == "curtain") {
+                const double threshold = style == "curtain" ? std::abs(nx - 0.5) * 2.0
+                                         : style == "grow"
+                                             ? std::max(std::abs(nx - 0.5) * 2.0, std::abs(ny - 0.5) * 2.0)
+                                             : std::min(1.0, std::hypot(nx - 0.5, ny - 0.5) * 1.45);
+                coverage = smoothstep((p * 1.10 - threshold) / 0.10);
+            } else if (style == "swipe_left" || style == "slide_left")
+                coverage = smoothstep((p * 1.08 - nx) / 0.08);
+            else if (style == "swipe_right" || style == "slide_right")
+                coverage = smoothstep((p * 1.08 - (1.0 - nx)) / 0.08);
+            else if (style == "slide_up")
+                coverage = smoothstep((p * 1.08 - ny) / 0.08);
+            else if (style == "slide_down")
+                coverage = smoothstep((p * 1.08 - (1.0 - ny)) / 0.08);
+            else if (style == "dissolve") {
+                std::uint32_t hash =
+                    static_cast<std::uint32_t>(row) * 73856093u ^ static_cast<std::uint32_t>(col) * 19349663u;
+                hash ^= hash >> 13;
+                hash *= 1274126177u;
+                hash ^= hash >> 16;
+                coverage = smoothstep((p * 1.12 - (hash & 65535u) / 65535.0) / 0.12);
+            }
+            coverage = std::clamp(coverage * 0.80 + p * 0.20, 0.0, 1.0);
+            const double strength = incoming ? coverage : 1.0 - coverage;
+            if (strength < 0.025) continue;
+            CellStyle shaded = cell.style;
+            shaded.r = static_cast<int>(std::lround(
+                shaded.r * strength + (config.use_terminal_background ? 0 : config.background_r) * (1.0 - strength)));
+            shaded.g = static_cast<int>(std::lround(
+                shaded.g * strength + (config.use_terminal_background ? 0 : config.background_g) * (1.0 - strength)));
+            shaded.b = static_cast<int>(std::lround(
+                shaded.b * strength + (config.use_terminal_background ? 0 : config.background_b) * (1.0 - strength)));
+            shaded.bold = shaded.bold && strength > 0.72;
+            if (shaded.has_bg) {
+                shaded.br = static_cast<int>(
+                    std::lround(shaded.br * strength +
+                                config.background_r * (config.use_terminal_background ? 0 : 1) * (1.0 - strength)));
+                shaded.bg = static_cast<int>(
+                    std::lround(shaded.bg * strength +
+                                config.background_g * (config.use_terminal_background ? 0 : 1) * (1.0 - strength)));
+                shaded.bb = static_cast<int>(
+                    std::lround(shaded.bb * strength +
+                                config.background_b * (config.use_terminal_background ? 0 : 1) * (1.0 - strength)));
+            }
+            result.put(row, col, cell.glyph, shaded);
+        }
+    return result;
+}
+void draw_centered_row(Screen& screen, int row, const std::string& text, double alpha, ColorRole role,
+                       const Config& config, int left) {
+    if (row < 1 || row > screen.rows() || alpha < 0.008 || text.empty()) return;
+    const int usable =
+        std::max(1, screen.cols() - config.horizontal_padding * 2 - std::max(0, left - config.horizontal_padding - 1));
+    std::string clipped = utf8_clip_cells(text, usable);
+    int width = text_cell_width(clipped);
+    int col = left > 0 ? left : std::max(1, (screen.cols() - width) / 2 + 1);
+    const CellStyle style = style_for_alpha(alpha, role, config);
+    for (const auto& unit : utf8_units(clipped)) {
+        int w = unicode_cell_width(unit);
+        if (w <= 0) {
+            screen.put(row, col, unit, style);
+            continue;
+        }
+        if (unit != " ") screen.put(row, col, unit, style);
+        col += w;
+    }
+}
+void draw_pause_indicator(Screen& screen, const Config& config) {
+    const int padding = std::min(config.horizontal_padding, std::max(0, (screen.cols() - 1) / 2));
+    const std::string label = utf8_clip_cells("⏸ Paused", std::max(1, screen.cols() - padding));
+    const int left = std::max(1, screen.cols() - padding - text_cell_width(label) + 1);
+    const CellStyle style = style_for_alpha(0.90, ColorRole::Status, config);
+    int col = left;
+    for (const auto& glyph : utf8_units(label)) {
+        screen.put(1, col, glyph, style);
+        col += std::max(1, unicode_cell_width(glyph));
+    }
+}
+bool visible_line(const LyricLine& line) {
+    return !line.empty && !trim(line.text).empty();
+}
+bool line_active(const LyricLine& line, double t) {
+    if (!visible_line(line)) return false;
+    if (line.end > line.start) return t >= line.start && t < line.end;
+    return t >= line.start && t <= line.start + 30.0;
+}
+std::vector<int> active_line_indices(const Lyrics& lyrics, double t) {
+    std::vector<int> out;
+    for (size_t i = 0; i < lyrics.lines.size(); ++i)
+        if (line_active(lyrics.lines[i], t)) out.push_back(static_cast<int>(i));
+    return out;
+}
+int focus_line_index(const Lyrics& lyrics, double t) {
+    auto active = active_line_indices(lyrics, t);
+    if (active.empty()) return -1;
+    int best = -1;
+    for (int idx : active) {
+        const auto& line = lyrics.lines[static_cast<size_t>(idx)];
+        if (line.is_background) continue;
+        if (best < 0 || line.start > lyrics.lines[static_cast<size_t>(best)].start + 1e-6) best = idx;
+    }
+    if (best >= 0) return best;
+    for (int idx : active)
+        if (best < 0 || lyrics.lines[static_cast<size_t>(idx)].start > lyrics.lines[static_cast<size_t>(best)].start)
+            best = idx;
+    return best;
+}
+int active_line_index(const Lyrics& lyrics, double t) {
+    return focus_line_index(lyrics, t);
+}
+double glyph_focus_alpha(const LyricLine& line, const TimedGlyph& glyph, double t, const Config& config) {
+    if (!config.letter_by_letter || line.glyphs_are_uniform) {
+        double intro = smoothstep((t - line.start) / std::max(0.04, config.fade_seconds));
+        return config.focus_dim_alpha + (1.0 - config.focus_dim_alpha) * intro;
+    }
+    const double reveal = std::max(config.letter_fade_seconds, glyph.duration);
+    const double fade = line.end > glyph.onset ? std::min(reveal, line.end - glyph.onset) : reveal;
+    double p = smoothstep((t - glyph.onset) / std::max(0.001, fade));
+    return config.focus_dim_alpha + (1.0 - config.focus_dim_alpha) * p;
+}
+double line_transition_progress(const LyricLine& line, double t, const Config& config);
+double line_animation_seconds(const LyricLine& line, const Config& config) {
+    return line.end > line.start
+               ? std::max(0.01, std::min(config.line_transition_seconds, (line.end - line.start) * 0.5))
+               : config.line_transition_seconds;
+}
+void draw_progressive_normal_row(Screen& screen, int row, const LyricLine& line, double t, double base_alpha,
+                                 double high_alpha, ColorRole role, const Config& config, int left = 0) {
+    if (row < 1 || row > screen.rows() || line.text.empty()) return;
+    assert(!line.glyphs.empty());
+    const auto& schedule = line.glyphs;
+    if (schedule.empty()) {
+        draw_centered_row(screen, row, line.text, high_alpha, role, config, left);
+        return;
+    }
+    const double tr = line_transition_progress(line, t, config);
+    double row_shift = 0.0;
+    double col_shift = 0.0;
+    const double remaining = 1.0 - tr;
+    if (config.line_transition_style == "slide_up")
+        row_shift = (config.line_transition_rows + 2) * remaining;
+    else if (config.line_transition_style == "slide_down")
+        row_shift = -(config.line_transition_rows + 2) * remaining;
+    else if (config.line_transition_style == "slide_left")
+        col_shift = (config.line_transition_columns + 6) * remaining;
+    else if (config.line_transition_style == "slide_right")
+        col_shift = -(config.line_transition_columns + 6) * remaining;
+    const int usable =
+        std::max(1, screen.cols() - config.horizontal_padding * 2 - std::max(0, left - config.horizontal_padding - 1));
+    int width = 0;
+    size_t visible_count = 0;
+    for (const auto& g : schedule) {
+        int w = std::max(0, unicode_cell_width(g.text));
+        if (width + w > usable) break;
+        width += w;
+        ++visible_count;
+    }
+    const int final_start_col = left > 0 ? left : std::max(1, (screen.cols() - width) / 2 + 1);
+    int final_col = final_start_col;
+    for (size_t gi = 0; gi < visible_count; ++gi) {
+        const auto& g = schedule[gi];
+        int w = unicode_cell_width(g.text);
+        if (w <= 0) {
+            if (final_col > final_start_col)
+                screen.put(row, final_col, g.text, style_for_alpha(high_alpha, role, config));
+            continue;
+        }
+        const double p =
+            (glyph_focus_alpha(line, g, t, config) - config.focus_dim_alpha) / (1.0 - config.focus_dim_alpha);
+        double a = base_alpha + (high_alpha - base_alpha) * p;
+        if (role == ColorRole::Concurrent || role == ColorRole::BackgroundVocal) {
+            const double fade = std::max(0.01, std::min(config.layer_fade_seconds, (line.end - line.start) * 0.5));
+            a *= smoothstep((t - line.start) / fade) * smoothstep((line.end - t) / fade);
+        }
+        const double q = visible_count <= 1 ? 0.5 : static_cast<double>(gi) / static_cast<double>(visible_count - 1);
+        const auto& ts = config.line_transition_style;
+        double reveal_alpha = 1.0;
+        if (tr < 0.999) {
+            const double soft_q =
+                std::max(0.005, config.transition_soft_edge_cells / std::max(1.0, static_cast<double>(visible_count)));
+            auto soft_inside = [&](double inside) {
+                return smoothstep((inside + soft_q) / soft_q);
+            };
+            if (ts == "swipe_left")
+                reveal_alpha = soft_inside(tr - q);
+            else if (ts == "swipe_right")
+                reveal_alpha = soft_inside(q - (1.0 - tr));
+            else if (ts == "grow" || ts == "curtain")
+                reveal_alpha = soft_inside(tr - std::abs(q - 0.5) * 2.0);
+            else if (ts == "dissolve") {
+                std::uint32_t h = static_cast<std::uint32_t>((gi + 1) * 2654435761u);
+                h ^= h >> 15;
+                const double threshold = (h & 0xffffu) / 65535.0;
+                reveal_alpha = smoothstep((tr - threshold + 0.10) / 0.10);
+            } else if (ts == "ripple") {
+                reveal_alpha = soft_inside(std::min(1.0, tr * 1.18) - std::abs(q - 0.5) * 2.0);
+            }
+        }
+        if (reveal_alpha > 0.008 && g.text != " ") {
+            const double glow = role == ColorRole::Focus ? karaoke_amount(line, g, t, config) : 0.0;
+            const double explosion = ts == "explode" ? std::sin(tr * 3.141592653589793) * (1.0 - tr) : 0.0;
+            const double spread = ts == "explode" ? tr : 1.0;
+            const double angle = static_cast<double>(gi + 1) * 2.399963229728653;
+            const double tx = final_start_col + width * 0.5 + (final_col - final_start_col - width * 0.5) * spread +
+                              col_shift + std::cos(angle) * config.layer_explode_columns * explosion;
+            const double ty = row + row_shift + std::sin(angle) * config.layer_explode_rows * explosion;
+            const bool sliding =
+                ts == "explode" || ts == "slide_left" || ts == "slide_right" || ts == "slide_up" || ts == "slide_down";
+            if (!sliding || !config.transition_motion_blur) {
+                const int rr = static_cast<int>(std::lround(ty));
+                const int cc = static_cast<int>(std::lround(tx));
+                if (rr >= 1 && rr <= screen.rows() && cc >= 1 && cc <= screen.cols())
+                    screen.put(rr, cc, g.text,
+                               glow_style(style_for_alpha(a * reveal_alpha, role, config), glow, config));
+            } else {
+                const int x0 = static_cast<int>(std::floor(tx));
+                const int y0 = static_cast<int>(std::floor(ty));
+                const double fx = tx - x0, fy = ty - y0;
+                const double blur = config.transition_motion_blur_strength;
+                struct Tap {
+                    int dx, dy;
+                    double w;
+                };
+                const Tap taps[] = {
+                    {0, 0, (1 - fx) * (1 - fy)}, {1, 0, fx * (1 - fy)}, {0, 1, (1 - fx) * fy}, {1, 1, fx * fy}};
+                const int primary_dx = fx >= 0.5 ? 1 : 0;
+                const int primary_dy = fy >= 0.5 ? 1 : 0;
+                for (const auto& tap : taps) {
+                    if (tap.w <= 0.001) continue;
+                    double factor = blur * tap.w;
+                    if (tap.dx == primary_dx && tap.dy == primary_dy) factor += 1.0 - blur;
+                    const double weighted = a * reveal_alpha * std::clamp(factor, 0.0, 1.0);
+                    const int rr = y0 + tap.dy, cc = x0 + tap.dx;
+                    if (rr >= 1 && rr <= screen.rows() && cc >= 1 && cc <= screen.cols())
+                        screen.put_brighter(rr, cc, g.text,
+                                            glow_style(style_for_alpha(weighted, role, config), glow, config));
+                }
+            }
+        }
+        final_col += w;
+    }
+}
+struct BigFontLayout {
+    int width = 5;
+    int height = 7;
+    double scale_x = 1.0;
+    double scale_y = 1.0;
+    int glyph_width = 5;
+    int glyph_height = 7;
+    int spacing = 1;
+    int line_gap = 1;
+    int total_height = 0;
+    std::vector<std::vector<TimedGlyph>> lines;
+};
+BigFontLayout big_font_layout(const LyricLine& line, const Config& config, int cols, int rows) {
+    BigFontLayout layout;
+    layout.width = config.big_font_style == "3x5" ? 3 : 5;
+    layout.height = config.big_font_style == "3x5" ? 5 : 7;
+    layout.scale_x = config.big_font_width_scale > 0 ? config.big_font_width_scale : config.big_font_scale;
+    layout.scale_y = config.big_font_height_scale > 0 ? config.big_font_height_scale : config.big_font_scale;
+    layout.glyph_width = std::max(1, static_cast<int>(std::ceil(layout.width * layout.scale_x)));
+    layout.glyph_height = std::max(1, static_cast<int>(std::ceil(layout.height * layout.scale_y)));
+    layout.spacing = static_cast<int>(std::ceil(config.big_font_letter_spacing * layout.scale_x));
+    layout.line_gap = config.big_font_line_gap;
+    const int usable = std::max(1, cols - config.horizontal_padding * 2);
+    if (layout.glyph_width < 2 || layout.glyph_height < 2 || usable < layout.glyph_width || rows < layout.glyph_height)
+        return layout;
+    assert(line.text.empty() || !line.glyphs.empty());
+    const auto& schedule = line.glyphs;
+    if (std::any_of(schedule.begin(), schedule.end(),
+                    [](const TimedGlyph& glyph) { return !big_font_safe_glyph(glyph); }))
+        return layout;
+    if (schedule.empty()) return layout;
+    const size_t max_chars =
+        static_cast<size_t>(std::max(1, (usable + layout.spacing) / (layout.glyph_width + layout.spacing)));
+    const size_t max_lines =
+        static_cast<size_t>(std::clamp((rows - 8 + layout.line_gap) / (layout.glyph_height + layout.line_gap), 1, 3));
+    layout.lines = wrap_glyphs(sanitize_big_font_glyphs(schedule), max_chars, max_lines);
+    if (!layout.lines.empty())
+        layout.total_height =
+            static_cast<int>(layout.lines.size()) * (layout.glyph_height + layout.line_gap) - layout.line_gap;
+    return layout;
+}
+size_t visible_big_glyphs(const BigFontLayout& layout) {
+    size_t count = 0;
+    for (const auto& row : layout.lines)
+        for (const auto& glyph : row)
+            if (glyph.text != " ") ++count;
+    return count;
+}
+size_t source_big_glyphs(const LyricLine& line) {
+    size_t count = 0;
+    assert(line.text.empty() || !line.glyphs.empty());
+    const auto& schedule = line.glyphs;
+    for (const auto& glyph : schedule) {
+        const char projected = big_font_glyph_char(glyph.text);
+        if (projected && projected != ' ') ++count;
+    }
+    return count;
+}
+Config compute_fitted_font_config(const LyricLine& line, const Config& config, int cols, int rows) {
+    if (!config.big_font || !config.big_font_auto_fit) return config;
+    if (std::any_of(line.glyphs.begin(), line.glyphs.end(),
+                    [](const TimedGlyph& glyph) { return !big_font_safe_glyph(glyph); }))
+        return config;
+    const size_t required = source_big_glyphs(line);
+    auto fits = [&](const Config& value) {
+        const auto layout = big_font_layout(line, value, cols, rows);
+        return layout.total_height > 0 && layout.total_height <= std::max(1, rows - 2) &&
+               visible_big_glyphs(layout) == required;
+    };
+    if (fits(config)) return config;
+    const double sx = config.big_font_width_scale > 0.0 ? config.big_font_width_scale : config.big_font_scale;
+    const double sy = config.big_font_height_scale > 0.0 ? config.big_font_height_scale : config.big_font_scale;
+    Config candidate = config;
+    double high = 1.0, low = 0.0;
+    for (int step = 1; step <= 64; ++step) {
+        const double fraction = 1.0 - step / 64.0;
+        candidate.big_font_width_scale = std::max(0.1, sx * fraction);
+        candidate.big_font_height_scale = std::max(0.1, sy * fraction);
+        if (fits(candidate)) {
+            low = fraction;
+            high = fraction + 1.0 / 64.0;
+            break;
+        }
+    }
+    if (low == 0.0) {
+        candidate.big_font_width_scale = 0.1;
+        candidate.big_font_height_scale = 0.1;
+        return candidate;
+    }
+    for (int i = 0; i < 10; ++i) {
+        const double middle = (low + high) * 0.5;
+        candidate.big_font_width_scale = std::max(0.1, sx * middle);
+        candidate.big_font_height_scale = std::max(0.1, sy * middle);
+        if (fits(candidate))
+            low = middle;
+        else
+            high = middle;
+    }
+    candidate.big_font_width_scale = std::max(0.1, sx * low);
+    candidate.big_font_height_scale = std::max(0.1, sy * low);
+    return candidate;
+}
+Config fitted_font_config(const LyricLine& line, const Config& config, int cols, int rows) {
+    if (!config.big_font || !config.big_font_auto_fit) return config;
+    struct FitCache {
+        bool valid = false;
+        std::string text, style;
+        std::array<double, 8> settings{};
+        int cols = 0, rows = 0;
+        double width = 0.0, height = 0.0;
+    };
+    static thread_local FitCache cache;
+    const std::array<double, 8> settings{config.big_font_scale,
+                                         config.big_font_width_scale,
+                                         config.big_font_height_scale,
+                                         static_cast<double>(config.big_font_letter_spacing),
+                                         static_cast<double>(config.big_font_line_gap),
+                                         static_cast<double>(config.horizontal_padding),
+                                         static_cast<double>(line.glyphs.size()),
+                                         0.0};
+    if (!cache.valid || cache.text != line.text || cache.style != config.big_font_style || cache.settings != settings ||
+        cache.cols != cols || cache.rows != rows) {
+        const Config fitted = compute_fitted_font_config(line, config, cols, rows);
+        cache.valid = true;
+        cache.text = line.text;
+        cache.style = config.big_font_style;
+        cache.settings = settings;
+        cache.cols = cols;
+        cache.rows = rows;
+        cache.width = fitted.big_font_width_scale;
+        cache.height = fitted.big_font_height_scale;
+    }
+    Config result = config;
+    result.big_font_width_scale = cache.width;
+    result.big_font_height_scale = cache.height;
+    return result;
+}
+std::vector<LyricLine> wrapped_plain_focus(const LyricLine& line, const Config& config, int cols) {
+    assert(line.text.empty() || !line.glyphs.empty());
+    const auto& glyphs = line.glyphs;
+    const int usable = std::max(1, cols - 2 * std::min(config.horizontal_padding, std::max(0, (cols - 1) / 4)));
+    std::vector<LyricLine> wrapped;
+    LyricLine current = line;
+    current.text.clear();
+    current.glyphs.clear();
+    int width = 0;
+    for (const auto& glyph : glyphs) {
+        const int glyph_width = std::max(0, unicode_cell_width(glyph.text));
+        if (width + glyph_width > usable && !current.glyphs.empty()) {
+            wrapped.push_back(current);
+            current.text.clear();
+            current.glyphs.clear();
+            width = 0;
+        }
+        current.text += glyph.text;
+        current.glyphs.push_back(glyph);
+        width += glyph_width;
+    }
+    if (!current.glyphs.empty()) wrapped.push_back(current);
+    return wrapped;
+}
+int block_line_width(const std::vector<TimedGlyph>& glyphs, const BigFontLayout& layout) {
+    return glyphs.empty() ? 0
+                          : static_cast<int>(glyphs.size()) * (layout.glyph_width + layout.spacing) - layout.spacing;
+}
+const std::vector<std::vector<std::string>>& scaled_font_pattern(char c, const Config& config,
+                                                                 const BigFontLayout& layout) {
+    static thread_local std::string cached_style;
+    static thread_local double cached_x = 0.0, cached_y = 0.0;
+    static thread_local std::map<char, std::vector<std::vector<std::string>>> cache;
+    if (cached_style != config.big_font_style || cached_x != layout.scale_x || cached_y != layout.scale_y) {
+        cache.clear();
+        cached_style = config.big_font_style;
+        cached_x = layout.scale_x;
+        cached_y = layout.scale_y;
+    }
+    const auto found = cache.find(c);
+    if (found != cache.end()) return found->second;
+    const auto source = font_pattern(c, config);
+    std::vector<std::vector<std::string>> result(static_cast<size_t>(layout.glyph_height),
+                                                 std::vector<std::string>(static_cast<size_t>(layout.glyph_width)));
+    const bool integral = std::abs(layout.scale_x - std::round(layout.scale_x)) < 0.000001 &&
+                          std::abs(layout.scale_y - std::round(layout.scale_y)) < 0.000001;
+    const int bits[4][2] = {{0, 3}, {1, 4}, {2, 5}, {6, 7}};
+    for (int y = 0; y < layout.glyph_height; ++y)
+        for (int x = 0; x < layout.glyph_width; ++x) {
+            if (integral) {
+                if (source[static_cast<size_t>(y / layout.scale_y)][static_cast<size_t>(x / layout.scale_x)] == '1')
+                    result[static_cast<size_t>(y)][static_cast<size_t>(x)] = "█";
+                continue;
+            }
+            unsigned mask = 0;
+            for (int dy = 0; dy < 4; ++dy)
+                for (int dx = 0; dx < 2; ++dx) {
+                    const double left = (x + dx * 0.5) / layout.scale_x;
+                    const double top = (y + dy * 0.25) / layout.scale_y;
+                    const double right = (x + (dx + 1) * 0.5) / layout.scale_x;
+                    const double bottom = (y + (dy + 1) * 0.25) / layout.scale_y;
+                    double covered = 0.0;
+                    for (int py = std::max(0, static_cast<int>(std::floor(top)));
+                         py < std::min(layout.height, static_cast<int>(std::ceil(bottom))); ++py)
+                        for (int px = std::max(0, static_cast<int>(std::floor(left)));
+                             px < std::min(layout.width, static_cast<int>(std::ceil(right))); ++px)
+                            if (source[static_cast<size_t>(py)][static_cast<size_t>(px)] == '1')
+                                covered +=
+                                    std::max(0.0, std::min(right, px + 1.0) - std::max(left, static_cast<double>(px))) *
+                                    std::max(0.0, std::min(bottom, py + 1.0) - std::max(top, static_cast<double>(py)));
+                    if (covered / ((right - left) * (bottom - top)) >= 0.25) mask |= 1u << bits[dy][dx];
+                }
+            if (mask) append_utf8(result[static_cast<size_t>(y)][static_cast<size_t>(x)], 0x2800u + mask);
+        }
+    return cache.emplace(c, std::move(result)).first->second;
+}
+double line_transition_progress(const LyricLine& line, double t, const Config& config) {
+    if (config.line_transition_style == "none" || line.start < 0.0) return 1.0;
+    const double elapsed = t - line.start;
+    if (elapsed <= 0.0) return 0.0;
+    return transition_ease(elapsed / line_animation_seconds(line, config), config.line_transition_easing);
+}
+double transition_cell_alpha(const std::string& style, double progress, int row, int col, int top, int bottom, int left,
+                             int right, double soft_edge_cells) {
+    if (progress >= 0.999 || style == "none" || style == "burst" || style == "wave") return 1.0;
+    const double w = std::max(1, right - left + 1);
+    const double h = std::max(1, bottom - top + 1);
+    const double nx = (col - left + 0.5) / w;
+    const double ny = (row - top + 0.5) / h;
+    const double soft_x = std::max(0.001, soft_edge_cells / w);
+    const double soft_y = std::max(0.001, soft_edge_cells / h);
+    auto edge_alpha = [](double signed_inside, double soft) {
+        if (soft <= 0.001) return signed_inside >= 0.0 ? 1.0 : 0.0;
+        return smoothstep((signed_inside + soft) / soft);
+    };
+    if (style == "swipe_left") return edge_alpha(progress - nx, soft_x);
+    if (style == "swipe_right") return edge_alpha(nx - (1.0 - progress), soft_x);
+    if (style == "grow") {
+        const double d = std::max(std::abs(nx - 0.5) * 2.0, std::abs(ny - 0.5) * 2.0);
+        return edge_alpha(progress - d, std::max(soft_x, soft_y));
+    }
+    if (style == "curtain") {
+        const double d = std::abs(nx - 0.5) * 2.0;
+        return edge_alpha(progress - d, soft_x * 2.0);
+    }
+    if (style == "dissolve") {
+        std::uint32_t x = static_cast<std::uint32_t>(row) * 73856093u ^ static_cast<std::uint32_t>(col) * 19349663u;
+        x ^= x >> 13;
+        x *= 1274126177u;
+        x ^= x >> 16;
+        const double threshold = (x & 0xffffu) / 65535.0;
+        const double soft = std::max(0.04, std::min(0.30, soft_edge_cells * 0.04));
+        return smoothstep((progress - threshold + soft) / soft);
+    }
+    if (style == "ripple") {
+        const double dx = (nx - 0.5) * 1.55;
+        const double dy = (ny - 0.5) * 2.0;
+        const double distance = std::sqrt(dx * dx + dy * dy);
+        return edge_alpha(progress * 1.25 - distance, std::max(soft_x, soft_y));
+    }
+    return 1.0;
+}
+// Draws the current line in the big font, with the line animation on top.
+int draw_big_focus(Screen& screen, int top, const LyricLine& line, double t, const Config& config) {
+    const auto layout = big_font_layout(line, config, screen.cols(), screen.rows());
+    if (layout.lines.empty()) {
+        draw_progressive_normal_row(screen, top, line, t, config.focus_dim_alpha, 1.0, ColorRole::Focus, config);
+        return 1;
+    }
+    const auto& wrapped = layout.lines;
+    const int cell_w = layout.glyph_width + layout.spacing;
+    const int total_h = layout.total_height;
+    int max_width = 1;
+    for (const auto& logical : wrapped)
+        max_width = std::max(max_width, block_line_width(logical, layout));
+    const int box_left = std::max(1, (screen.cols() - max_width) / 2 + 1);
+    const int box_right = std::min(screen.cols(), box_left + max_width - 1);
+    const int box_top = top;
+    const int box_bottom = std::min(screen.rows(), top + total_h - 1);
+    const double tr = line_transition_progress(line, t, config);
+    const std::string& style_name = config.line_transition_style;
+    double slide_dx = 0.0, slide_dy = 0.0;
+    double morph_scale = 1.0;
+    const bool vertical_morph =
+        config.vertical_slide_morph && (style_name == "slide_up" || style_name == "slide_down") && tr < 0.999;
+    const double box_center_x = (box_left + box_right) * 0.5;
+    const double box_center_y = (box_top + box_bottom) * 0.5;
+    if (tr < 0.999) {
+        const double remaining = 1.0 - tr;
+        if (vertical_morph) {
+            const double inactive_center =
+                style_name == "slide_up"
+                    ? static_cast<double>(box_bottom + config.context_focus_gap + config.vertical_slide_source_gap + 1)
+                    : static_cast<double>(box_top - config.context_focus_gap - config.vertical_slide_source_gap - 1);
+            slide_dy = (inactive_center - box_center_y) * remaining;
+            morph_scale = config.vertical_slide_start_scale + (1.0 - config.vertical_slide_start_scale) * tr;
+            const double source_row = inactive_center + (box_center_y - inactive_center) * tr;
+            const double source_fade =
+                config.vertical_slide_source_alpha * (1.0 - smootherstep(std::clamp(tr / 0.72, 0.0, 1.0)));
+            draw_centered_row(screen, static_cast<int>(std::lround(source_row)), line.text, source_fade,
+                              ColorRole::Context, config);
+        } else {
+            if (style_name == "slide_up")
+                slide_dy = (config.line_transition_rows + 4) * remaining;
+            else if (style_name == "slide_down")
+                slide_dy = -(config.line_transition_rows + 4) * remaining;
+        }
+        if (style_name == "slide_left")
+            slide_dx = (config.line_transition_columns + 8) * remaining;
+        else if (style_name == "slide_right")
+            slide_dx = -(config.line_transition_columns + 8) * remaining;
+    }
+    int y = top;
+    for (const auto& logical : wrapped) {
+        const int width = block_line_width(logical, layout);
+        const int left = std::max(1, (screen.cols() - width) / 2 + 1);
+        for (size_t gi = 0; gi < logical.size(); ++gi) {
+            const auto& g = logical[gi];
+            char c = (g.text.size() == 1 && static_cast<unsigned char>(g.text[0]) < 128) ? g.text[0] : '?';
+            const auto& pat = scaled_font_pattern(c, config, layout);
+            double alpha = glyph_focus_alpha(line, g, t, config);
+            const double glow = karaoke_amount(line, g, t, config);
+            if (style_name == "grow" || style_name == "swipe_left" || style_name == "swipe_right" ||
+                style_name == "slide_left" || style_name == "slide_right" || style_name == "slide_up" ||
+                style_name == "slide_down" || style_name == "dissolve" || style_name == "ripple" ||
+                style_name == "curtain") {
+                if (vertical_morph)
+                    alpha *= 0.18 + 0.82 * smootherstep(tr);
+                else
+                    alpha *= 0.40 + 0.60 * std::clamp(tr * 1.35, 0.0, 1.0);
+            }
+            const int gx = left + static_cast<int>(gi) * cell_w;
+            for (int py = 0; py < layout.glyph_height; ++py) {
+                const int final_row = y + py;
+                for (int px = 0; px < layout.glyph_width; ++px) {
+                    if (pat[static_cast<size_t>(py)][static_cast<size_t>(px)].empty()) continue;
+                    const int final_col = gx + px;
+                    const double mask_alpha =
+                        transition_cell_alpha(style_name, tr, final_row, final_col, box_top, box_bottom, box_left,
+                                              box_right, config.transition_soft_edge_cells);
+                    if (mask_alpha < 0.01) continue;
+                    const double tx = box_center_x + (final_col - box_center_x) * morph_scale + slide_dx;
+                    const double ty = box_center_y + (final_row - box_center_y) * morph_scale + slide_dy;
+                    const bool sliding = style_name == "slide_left" || style_name == "slide_right" ||
+                                         style_name == "slide_up" || style_name == "slide_down";
+                    if (!sliding || !config.transition_motion_blur) {
+                        const int row = static_cast<int>(std::lround(ty));
+                        const int col = static_cast<int>(std::lround(tx));
+                        const CellStyle st =
+                            glow_style(style_for_alpha(alpha * mask_alpha, ColorRole::Focus, config), glow, config);
+                        if (row >= 1 && row <= screen.rows() && col >= 1 && col <= screen.cols())
+                            screen.put(row, col, pat[static_cast<size_t>(py)][static_cast<size_t>(px)], st);
+                    } else {
+                        const int x0 = static_cast<int>(std::floor(tx));
+                        const int y0 = static_cast<int>(std::floor(ty));
+                        const double fx = tx - x0;
+                        const double fy = ty - y0;
+                        const double blur = config.transition_motion_blur_strength;
+                        struct Tap {
+                            int dx, dy;
+                            double w;
+                        };
+                        const Tap taps[] = {{0, 0, (1.0 - fx) * (1.0 - fy)},
+                                            {1, 0, fx * (1.0 - fy)},
+                                            {0, 1, (1.0 - fx) * fy},
+                                            {1, 1, fx * fy}};
+                        const int primary_dx = fx >= 0.5 ? 1 : 0;
+                        const int primary_dy = fy >= 0.5 ? 1 : 0;
+                        for (const auto& tap : taps) {
+                            if (tap.w <= 0.001) continue;
+                            double factor = blur * tap.w;
+                            if (tap.dx == primary_dx && tap.dy == primary_dy) factor += 1.0 - blur;
+                            const double weighted = alpha * mask_alpha * std::clamp(factor, 0.0, 1.0);
+                            const CellStyle st =
+                                glow_style(style_for_alpha(weighted, ColorRole::Focus, config), glow, config);
+                            const int row = y0 + tap.dy, col = x0 + tap.dx;
+                            if (row >= 1 && row <= screen.rows() && col >= 1 && col <= screen.cols())
+                                screen.put_brighter(row, col, pat[static_cast<size_t>(py)][static_cast<size_t>(px)],
+                                                    st);
+                        }
+                    }
+                }
+            }
+        }
+        y += layout.glyph_height + layout.line_gap;
+    }
+    return y - top - layout.line_gap;
+}
+std::vector<int> primary_visible_indices(const Lyrics& lyrics) {
+    std::vector<int> out;
+    for (size_t i = 0; i < lyrics.lines.size(); ++i)
+        if (visible_line(lyrics.lines[i]) && !lyrics.lines[i].is_background) out.push_back(static_cast<int>(i));
+    if (out.empty()) {
+        for (size_t i = 0; i < lyrics.lines.size(); ++i)
+            if (visible_line(lyrics.lines[i])) out.push_back(static_cast<int>(i));
+    }
+    return out;
+}
+int display_focus_line_index(const Lyrics& lyrics, double t, double waiting_min_gap) {
+    int active = focus_line_index(lyrics, t);
+    if (active >= 0) return active;
+    auto seq = primary_visible_indices(lyrics);
+    if (seq.empty()) return -1;
+    int previous = -1;
+    int next = -1;
+    for (int idx : seq) {
+        const auto& line = lyrics.lines[static_cast<size_t>(idx)];
+        if (line.start <= t) previous = idx;
+        if (line.start > t) {
+            next = idx;
+            break;
+        }
+    }
+    if (previous >= 0 && next >= 0) {
+        const auto& a = lyrics.lines[static_cast<size_t>(previous)];
+        const auto& b = lyrics.lines[static_cast<size_t>(next)];
+        double gap_start = a.end > a.start ? a.end : a.start;
+        double gap = b.start - gap_start;
+        if (gap < waiting_min_gap) return previous;
+        return -1;
+    }
+    if (previous >= 0) return previous;
+    if (next >= 0 && lyrics.lines[static_cast<size_t>(next)].start < waiting_min_gap) return next;
+    return -1;
+}
+std::optional<GapInfo> waiting_gap_at(const Lyrics& lyrics, double t, double min_gap) {
+    if (!active_line_indices(lyrics, t).empty()) return std::nullopt;
+    auto visible = primary_visible_indices(lyrics);
+    if (visible.empty()) return std::nullopt;
+    const auto& first = lyrics.lines[static_cast<size_t>(visible.front())];
+    if (first.start >= min_gap && t >= 0.0 && t < first.start) return GapInfo{-1, visible.front(), 0.0, first.start};
+    for (size_t n = 0; n + 1 < visible.size(); ++n) {
+        int a = visible[n], b = visible[n + 1];
+        double start = lyrics.lines[static_cast<size_t>(a)].end;
+        double end = lyrics.lines[static_cast<size_t>(b)].start;
+        if (end - start >= min_gap && t >= start && t < end) return GapInfo{a, b, start, end};
+    }
+    return std::nullopt;
+}
+std::optional<GapInfo> gap_before_line(const Lyrics& lyrics, int line_index, double min_gap) {
+    if (line_index < 0 || static_cast<size_t>(line_index) >= lyrics.lines.size()) return std::nullopt;
+    int previous = -1;
+    for (int i = line_index - 1; i >= 0; --i) {
+        if (visible_line(lyrics.lines[static_cast<size_t>(i)]) && !lyrics.lines[static_cast<size_t>(i)].is_background) {
+            previous = i;
+            break;
+        }
+    }
+    double start = previous >= 0 ? lyrics.lines[static_cast<size_t>(previous)].end : 0.0;
+    double end = lyrics.lines[static_cast<size_t>(line_index)].start;
+    if (end - start >= min_gap) return GapInfo{previous, line_index, start, end};
+    return std::nullopt;
+}
+void draw_point(Screen& screen, int row, int col, const std::string& glyph, double alpha, const Config& config,
+                ColorRole role = ColorRole::Waiting) {
+    if (row < 1 || row > screen.rows() || col < 1 || col > screen.cols() || alpha < 0.008) return;
+    screen.put(row, col, glyph, style_for_alpha(alpha, role, config));
+}
+void draw_waiting_dots(Screen& screen, int center, double elapsed, const Config& config) {
+    constexpr double pi = 3.14159265358979323846;
+    double intro = smoothstep(elapsed / std::max(0.05, config.fade_seconds));
+    double base_phase = elapsed / config.waiting_dot_period * (2.0 * pi);
+    const int spacing = std::min(6, std::max(0, (screen.cols() - 1) / 2));
+    const int center_col = screen.cols() / 2 + 1;
+    for (int i = 0; i < 3; ++i) {
+        double phase = base_phase - static_cast<double>(i) * 0.88;
+        double wave = (std::sin(phase) + 1.0) * 0.5;
+        double bounce = smootherstep(wave);
+        int lift = static_cast<int>(std::lround(config.waiting_bounce_rows * bounce));
+        int row = center - lift;
+        int col = center_col + (i - 1) * spacing;
+        std::string glyph = bounce > 0.72 ? "●" : (bounce > 0.30 ? "•" : "·");
+        double alpha = intro * (0.30 + 0.70 * bounce);
+        draw_point(screen, row, col, glyph, alpha, config, ColorRole::Waiting);
+    }
+}
+void draw_wait_explosion(Screen& screen, int center, const Lyrics& lyrics, int line_index, double t,
+                         const Config& config) {
+    if (!config.waiting_animation) return;
+    auto gap = gap_before_line(lyrics, line_index, config.waiting_min_gap);
+    if (!gap) return;
+    double elapsed = t - gap->end;
+    if (elapsed < 0.0 || elapsed > config.waiting_explode_seconds) return;
+    double p = std::clamp(elapsed / config.waiting_explode_seconds, 0.0, 1.0);
+    double move = smootherstep(p);
+    double alpha = 1.0 - smoothstep(p);
+    int center_col = screen.cols() / 2 + 1;
+    static const std::array<std::pair<int, int>, 9> dirs{
+        {{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {1, -1}, {-1, 1}, {1, 1}, {0, -2}}};
+    for (size_t i = 0; i < dirs.size(); ++i) {
+        auto [dx0, dy0] = dirs[i];
+        int dx = static_cast<int>(std::lround(dx0 * config.waiting_explode_columns * move));
+        int dy = static_cast<int>(std::lround(dy0 * (config.waiting_bounce_rows + 1) * 0.65 * move));
+        std::string glyph = p < 0.30 ? "●" : (p < 0.67 ? "•" : "·");
+        draw_point(screen, center + dy, center_col + dx, glyph,
+                   alpha * (0.72 + 0.28 * (static_cast<double>(i % 3) / 2.0)), config, ColorRole::Transition);
+    }
+}
+void draw_line_transition(Screen& screen, int center_row, const LyricLine& line, double t, const Config& config) {
+    if ((config.line_transition_style != "burst" && config.line_transition_style != "wave") || line.start < 0.0) return;
+    const double elapsed = t - line.start;
+    const double seconds = line_animation_seconds(line, config);
+    if (elapsed < 0.0 || elapsed > seconds) return;
+    const double p = std::clamp(elapsed / seconds, 0.0, 1.0);
+    const double move = transition_ease(p, config.line_transition_easing);
+    const double alpha = 1.0 - smoothstep(p);
+    const int center_col = screen.cols() / 2 + 1;
+    if (config.line_transition_style == "wave") {
+        const int half = std::max(2, config.line_transition_columns);
+        const int points = std::max(4, config.line_transition_particles);
+        constexpr double pi = 3.14159265358979323846;
+        for (int i = 0; i < points; ++i) {
+            const double q = points <= 1 ? 0.5 : static_cast<double>(i) / (points - 1);
+            const double x = (q * 2.0 - 1.0) * half;
+            const double y = std::sin(q * pi * 4.0 - p * pi * 2.0) * config.line_transition_rows * (1.0 - p);
+            draw_point(screen, center_row + static_cast<int>(std::lround(y)),
+                       center_col + static_cast<int>(std::lround(x)), (i % 3 == 0 ? "*" : "."),
+                       alpha * (0.55 + 0.45 * std::sin(q * pi)), config, ColorRole::Transition);
+        }
+        return;
+    }
+    constexpr double pi = 3.14159265358979323846;
+    const int points = std::max(4, config.line_transition_particles);
+    for (int i = 0; i < points; ++i) {
+        const double angle = (2.0 * pi * i) / points + (i % 2 ? 0.17 : -0.09);
+        const double radial = 0.35 + 0.65 * ((i % 5) / 4.0);
+        const int dx = static_cast<int>(std::lround(std::cos(angle) * config.line_transition_columns * radial * move));
+        const int dy = static_cast<int>(std::lround(std::sin(angle) * config.line_transition_rows * radial * move));
+        const char* glyph = p < 0.28 ? "*" : (p < 0.68 ? "+" : ".");
+        draw_point(screen, center_row + dy, center_col + dx, glyph, alpha * (0.62 + 0.38 * radial), config,
+                   ColorRole::Transition);
+    }
+}
+struct ContextPlan {
+    int before = 0;
+    int after = 0;
+    int focus_top = 1;
+};
+struct ActiveLayerPlacement {
+    int index = -1;
+    int lane = 0;
+    int row = 1;
+};
+const std::string& visual_lyrics_key(const Lyrics& lyrics) {
+    return lyrics.visual_key;
+}
+
+ContextPlan make_context_plan(int screen_rows, int focus_height, int upper_extra_rows, int lower_extra_rows,
+                              int available_before, int available_after, const Config& config,
+                              int fixed_focus_top = 0) {
+    ContextPlan plan;
+    available_before = config.show_previous ? std::max(0, available_before) : 0;
+    available_after = config.show_next ? std::max(0, available_after) : 0;
+    const int edge = std::clamp(config.context_edge_margin, 0, std::max(0, (screen_rows - 1) / 2));
+    const int step = std::max(1, config.line_spacing);
+    const int usable_rows = std::max(1, screen_rows - edge * 2);
+    focus_height = std::clamp(focus_height, 1, usable_rows);
+    upper_extra_rows = std::max(0, upper_extra_rows);
+    lower_extra_rows = std::max(0, lower_extra_rows);
+    int centered_top = std::max(1, (screen_rows - focus_height) / 2 + 1);
+    centered_top = std::clamp(centered_top, edge + 1, std::max(edge + 1, screen_rows - edge - focus_height + 1));
+    if (!config.lock_focus_center)
+        centered_top = std::clamp(
+            edge + 1 +
+                std::min(available_before, config.context_auto ? available_before : config.context_before) * step +
+                (available_before > 0 ? config.context_focus_gap : 0) + upper_extra_rows,
+            edge + 1, std::max(edge + 1, screen_rows - edge - focus_height + 1 - lower_extra_rows));
+    if (fixed_focus_top > 0)
+        centered_top = std::clamp(fixed_focus_top, edge + 1, std::max(edge + 1, screen_rows - edge - focus_height + 1));
+    plan.focus_top = centered_top;
+    const int top_near = plan.focus_top - upper_extra_rows - config.context_focus_gap - 1;
+    const int top_far = edge + 1;
+    const int bottom_near = plan.focus_top + focus_height + lower_extra_rows + config.context_focus_gap;
+    const int bottom_far = screen_rows - edge;
+    auto side_capacity = [&](int near_row, int far_row) -> int {
+        if (near_row < 1 || far_row < 1) return 0;
+        int span = std::abs(near_row - far_row);
+        if (config.context_layout == "spread") return span + 1;
+        return span / step + 1;
+    };
+    int cap_before = top_near >= top_far ? side_capacity(top_near, top_far) : 0;
+    int cap_after = bottom_near <= bottom_far ? side_capacity(bottom_near, bottom_far) : 0;
+    if (config.context_auto) {
+        plan.before = std::min(available_before, cap_before);
+        plan.after = std::min(available_after, cap_after);
+    } else {
+        plan.before = std::min({config.context_before, available_before, cap_before});
+        plan.after = std::min({config.context_after, available_after, cap_after});
+    }
+    if (config.context_max_lines > 0) {
+        while (plan.before + plan.after > config.context_max_lines) {
+            if (plan.before > plan.after && plan.before > 0)
+                --plan.before;
+            else if (plan.after > 0)
+                --plan.after;
+            else if (plan.before > 0)
+                --plan.before;
+            else
+                break;
+        }
+    }
+    return plan;
+}
+int spread_row_near_to_far(int ordinal, int count, int near_row, int far_row) {
+    if (count <= 0) return near_row;
+    if (count == 1) return (near_row + far_row) / 2;
+    double f = static_cast<double>(ordinal - 1) / static_cast<double>(count - 1);
+    return static_cast<int>(std::lround(near_row + (far_row - near_row) * f));
+}
+std::pair<std::vector<int>, std::vector<int>> context_candidates(const Lyrics& lyrics, int focus_idx,
+                                                                 const std::set<int>& excluded) {
+    std::vector<int> before, after;
+    auto seq = primary_visible_indices(lyrics);
+    auto it = std::find(seq.begin(), seq.end(), focus_idx);
+    if (it == seq.end()) return {before, after};
+    const int pos = static_cast<int>(std::distance(seq.begin(), it));
+    for (int p = pos - 1; p >= 0; --p) {
+        int idx = seq[static_cast<size_t>(p)];
+        if (!excluded.count(idx)) before.push_back(idx);
+    }
+    for (int p = pos + 1; p < static_cast<int>(seq.size()); ++p) {
+        int idx = seq[static_cast<size_t>(p)];
+        if (!excluded.count(idx)) after.push_back(idx);
+    }
+    return {before, after};
+}
+std::vector<int> unique_active_layers(const Lyrics& lyrics, int focus_idx, double t) {
+    std::vector<int> candidates;
+    for (size_t i = 0; i < lyrics.lines.size(); ++i) {
+        const int idx = static_cast<int>(i);
+        if (idx == focus_idx || !line_active(lyrics.lines[i], t)) continue;
+        const auto& line = lyrics.lines[i];
+        const auto same = [&](int other) {
+            const auto& value = lyrics.lines[static_cast<size_t>(other)];
+            return line.text == value.text && line.start == value.start && line.end == value.end &&
+                   line.is_background == value.is_background && line.is_duet == value.is_duet;
+        };
+        if (focus_idx >= 0 && static_cast<size_t>(focus_idx) < lyrics.lines.size() && same(focus_idx)) continue;
+        if (std::none_of(candidates.begin(), candidates.end(), same)) candidates.push_back(idx);
+    }
+    return candidates;
+}
+std::vector<ActiveLayerPlacement> plan_active_layers(const Lyrics& lyrics, int focus_idx, double t, int focus_top,
+                                                     int focus_height, int screen_rows, const Config& config,
+                                                     VisualState& visual, int& upper_reserved_rows,
+                                                     int& lower_reserved_rows) {
+    upper_reserved_rows = 0;
+    lower_reserved_rows = 0;
+    const std::string& key = visual_lyrics_key(lyrics);
+    if (visual.lyrics_key != key) {
+        visual.lyrics_key = key;
+        visual.active_lane_for_line.clear();
+    }
+    if (!config.multilayer_lyrics) {
+        visual.active_lane_for_line.clear();
+        return {};
+    }
+    auto candidates = unique_active_layers(lyrics, focus_idx, t);
+    if (candidates.empty()) {
+        visual.active_lane_for_line.clear();
+        return {};
+    }
+    const int edge = std::clamp(config.context_edge_margin, 0, std::max(0, (screen_rows - 1) / 2));
+    const int gap = std::max(0, config.active_layer_gap);
+    const int step = 1 + std::max(0, config.active_layer_spacing);
+    const int first_above = focus_top - gap - 1;
+    const int first_below = focus_top + focus_height + gap;
+    const int top_capacity = first_above >= edge + 1 ? 1 + (first_above - (edge + 1)) / step : 0;
+    const int bottom_capacity = first_below <= screen_rows - edge ? 1 + ((screen_rows - edge) - first_below) / step : 0;
+    const int physical_capacity = top_capacity + bottom_capacity;
+    if (physical_capacity <= 0) {
+        visual.active_lane_for_line.clear();
+        return {};
+    }
+    std::stable_sort(candidates.begin(), candidates.end(), [&](int a, int b) {
+        const auto& A = lyrics.lines[static_cast<size_t>(a)];
+        const auto& B = lyrics.lines[static_cast<size_t>(b)];
+        auto rank = [](const LyricLine& x) {
+            if (!x.is_background && !x.is_duet) return 0;
+            if (x.is_duet && !x.is_background) return 1;
+            return 2;
+        };
+        if (rank(A) != rank(B)) return rank(A) < rank(B);
+        if (A.start != B.start) return A.start < B.start;
+        return a < b;
+    });
+    int visible_limit = physical_capacity;
+    if (!config.multilayer_auto_fit && config.max_active_layers > 0)
+        visible_limit = std::min(visible_limit, config.max_active_layers);
+    if (static_cast<int>(candidates.size()) > visible_limit) candidates.resize(static_cast<size_t>(visible_limit));
+    std::set<int> selected(candidates.begin(), candidates.end());
+    for (auto it = visual.active_lane_for_line.begin(); it != visual.active_lane_for_line.end();) {
+        const int lane = it->second;
+        const bool valid_side = lane < 0 ? -lane <= top_capacity : lane <= bottom_capacity;
+        if (!selected.count(it->first) || lane == 0 || !valid_side)
+            it = visual.active_lane_for_line.erase(it);
+        else
+            ++it;
+    }
+    std::set<int> used;
+    for (const auto& [idx, lane] : visual.active_lane_for_line)
+        used.insert(lane);
+    auto first_free = [&](int sign) -> int {
+        const int cap = sign < 0 ? top_capacity : bottom_capacity;
+        for (int n = 1; n <= cap; ++n) {
+            int lane = sign * n;
+            if (!used.count(lane)) return lane;
+        }
+        return 0;
+    };
+    for (int idx : candidates) {
+        if (visual.active_lane_for_line.count(idx)) continue;
+        const auto& line = lyrics.lines[static_cast<size_t>(idx)];
+        int preferred = line.is_background ? +1 : (idx < focus_idx ? -1 : +1);
+        if (line.is_duet && !line.is_background && idx < focus_idx) preferred = -1;
+        int lane = first_free(preferred);
+        if (lane == 0) lane = first_free(-preferred);
+        if (lane != 0) {
+            visual.active_lane_for_line[idx] = lane;
+            used.insert(lane);
+        }
+    }
+    std::vector<ActiveLayerPlacement> out;
+    for (int idx : candidates) {
+        auto it = visual.active_lane_for_line.find(idx);
+        if (it == visual.active_lane_for_line.end()) continue;
+        int lane = it->second;
+        int row = lane < 0 ? first_above - ((-lane) - 1) * step : first_below + (lane - 1) * step;
+        if (row < edge + 1 || row > screen_rows - edge) continue;
+        out.push_back({idx, lane, row});
+        int reserved = gap + 1 + (std::abs(lane) - 1) * step;
+        if (lane < 0)
+            upper_reserved_rows = std::max(upper_reserved_rows, reserved);
+        else
+            lower_reserved_rows = std::max(lower_reserved_rows, reserved);
+    }
+    return out;
+}
+void draw_context_around(Screen& screen, const Lyrics& lyrics, int focus_top, int focus_height, int upper_reserved_rows,
+                         int lower_reserved_rows, const std::vector<int>& before_indices,
+                         const std::vector<int>& after_indices, const ContextPlan& plan, const Config& config) {
+    const int step = std::max(1, config.line_spacing);
+    const int edge = std::max(0, config.context_edge_margin);
+    const int top_near = focus_top - upper_reserved_rows - config.context_focus_gap - 1;
+    const int top_far = edge + 1;
+    for (int d = 1; d <= plan.before && d <= static_cast<int>(before_indices.size()); ++d) {
+        const auto& line = lyrics.lines[static_cast<size_t>(before_indices[static_cast<size_t>(d - 1)])];
+        double a = config.context_alpha * std::max(0.42, 1.0 - 0.10 * (d - 1));
+        int row = config.context_layout == "spread" ? spread_row_near_to_far(d, plan.before, top_near, top_far)
+                                                    : top_near - (d - 1) * step;
+        draw_centered_row(screen, row, line.text, a, ColorRole::Context, config);
+    }
+    const int bottom_near = focus_top + focus_height + lower_reserved_rows + config.context_focus_gap;
+    const int bottom_far = screen.rows() - edge;
+    for (int d = 1; d <= plan.after && d <= static_cast<int>(after_indices.size()); ++d) {
+        const auto& line = lyrics.lines[static_cast<size_t>(after_indices[static_cast<size_t>(d - 1)])];
+        double a = config.context_alpha * std::max(0.42, 1.0 - 0.10 * (d - 1));
+        int row = config.context_layout == "spread" ? spread_row_near_to_far(d, plan.after, bottom_near, bottom_far)
+                                                    : bottom_near + (d - 1) * step;
+        draw_centered_row(screen, row, line.text, a, ColorRole::Context, config);
+    }
+}
+void draw_wait_context(Screen& screen, const Lyrics& lyrics, const GapInfo& gap, int wait_top, int wait_height,
+                       const ContextPlan& plan, const Config& config) {
+    auto seq = primary_visible_indices(lyrics);
+    int prev_pos = -1, next_pos = -1;
+    for (size_t i = 0; i < seq.size(); ++i) {
+        if (seq[i] == gap.previous) prev_pos = static_cast<int>(i);
+        if (seq[i] == gap.next) next_pos = static_cast<int>(i);
+    }
+    const int step = std::max(1, config.line_spacing);
+    const int edge = std::max(0, config.context_edge_margin);
+    if (prev_pos >= 0) {
+        const int near_row = wait_top - config.context_focus_gap - 1;
+        const int far_row = edge + 1;
+        int count = std::min(plan.before, prev_pos + 1);
+        for (int d = 0; d < count; ++d) {
+            int idx = seq[static_cast<size_t>(prev_pos - d)];
+            int row = config.context_layout == "spread" ? spread_row_near_to_far(d + 1, count, near_row, far_row)
+                                                        : wait_top - config.context_focus_gap - 1 - d * step;
+            double a = config.context_alpha * std::max(0.42, 1.0 - 0.10 * d);
+            draw_centered_row(screen, row, lyrics.lines[static_cast<size_t>(idx)].text, a, ColorRole::Context, config);
+        }
+    }
+    if (next_pos >= 0) {
+        int count = std::min(plan.after, static_cast<int>(seq.size()) - next_pos);
+        const int near_row = wait_top + wait_height + config.context_focus_gap;
+        const int far_row = screen.rows() - edge;
+        for (int d = 0; d < count; ++d) {
+            int idx = seq[static_cast<size_t>(next_pos + d)];
+            int row = config.context_layout == "spread" ? spread_row_near_to_far(d + 1, count, near_row, far_row)
+                                                        : wait_top + wait_height + config.context_focus_gap + d * step;
+            double a = config.context_alpha * std::max(0.42, 1.0 - 0.10 * d);
+            draw_centered_row(screen, row, lyrics.lines[static_cast<size_t>(idx)].text, a, ColorRole::Context, config);
+        }
+    }
+}
+// The list view. It scrolls through the song and puts a bar behind the line being sung.
+void draw_list_view(Screen& screen, const Lyrics& lyrics, double t, const Config& config, VisualState& visual,
+                    Clock::time_point now) {
+    const auto seq = primary_visible_indices(lyrics);
+    visual.list_animating = false;
+    if (seq.empty()) return;
+    const int focus = focus_line_index(lyrics, t);
+    int anchor = 0;
+    for (size_t i = 0; i < seq.size(); ++i) {
+        if (seq[i] == focus) {
+            anchor = static_cast<int>(i);
+            break;
+        }
+        if (lyrics.lines[static_cast<size_t>(seq[i])].start <= t) anchor = static_cast<int>(i);
+    }
+    const bool highlighted = line_active(lyrics.lines[static_cast<size_t>(seq[static_cast<size_t>(anchor)])], t);
+    if (now >= visual.manual_until) visual.manual_scroll = 0;
+    visual.manual_scroll = std::clamp(visual.manual_scroll, -anchor, static_cast<int>(seq.size()) - 1 - anchor);
+    const double target = anchor + visual.manual_scroll;
+    if (visual.list_key != lyrics.visual_key || config.list_scroll_seconds <= 0.0) {
+        visual.list_key = lyrics.visual_key;
+        visual.list_scroll = target;
+    } else {
+        const double dt = std::clamp(std::chrono::duration<double>(now - visual.list_tick).count(), 0.0, 0.25);
+        visual.list_scroll += (target - visual.list_scroll) * (1.0 - std::exp(-dt * 4.0 / config.list_scroll_seconds));
+        if (std::abs(target - visual.list_scroll) < 0.01) visual.list_scroll = target;
+    }
+    visual.list_tick = now;
+    visual.list_animating = visual.list_scroll != target;
+    const int step = std::max(1, config.line_spacing);
+    const int center = std::max(1, screen.rows() * 2 / 5);
+    const int pad = std::min(config.horizontal_padding, std::max(0, (screen.cols() - 8) / 4));
+    const int left = config.list_alignment == "left" ? pad + 3 : 0;
+    Config row_config = config;
+    row_config.horizontal_padding = pad;
+    for (size_t i = 0; i < seq.size(); ++i) {
+        const double distance = static_cast<double>(i) - visual.list_scroll;
+        const int row = static_cast<int>(std::lround(center + distance * step));
+        if (row < 1 || row > screen.rows()) continue;
+        const auto& line = lyrics.lines[static_cast<size_t>(seq[i])];
+        if (highlighted && static_cast<int>(i) == anchor) {
+            draw_progressive_normal_row(screen, row, line, t, std::max(config.focus_dim_alpha, 0.55), 1.0,
+                                        ColorRole::Focus, row_config, left);
+            int text_left = left;
+            if (left <= 0)
+                text_left =
+                    std::max(1, (screen.cols() -
+                                 text_cell_width(utf8_clip_cells(line.text, std::max(1, screen.cols() - pad * 2)))) /
+                                        2 +
+                                    1);
+            screen.put(row, std::max(1, text_left - 2), "▶", style_for_alpha(1.0, ColorRole::Focus, config));
+            const Rgb bar = mix_rgb(accent_rgb(config), base_rgb(config), 0.30);
+            for (int col = std::max(1, pad); col <= std::min(screen.cols(), screen.cols() - pad + 1); ++col)
+                screen.at(row, col).style = with_bg(screen.at(row, col).style, bar);
+            if (!gap_before_line(lyrics, seq[i], config.waiting_min_gap))
+                draw_line_transition(screen, row, line, t, config);
+        } else if (line_active(line, t))
+            draw_progressive_normal_row(screen, row, line, t, config.concurrent_alpha * 0.42, config.concurrent_alpha,
+                                        ColorRole::Concurrent, row_config, left);
+        else
+            draw_centered_row(screen, row, line.text,
+                              config.context_alpha * std::max(0.25, 1.0 - 0.12 * (std::abs(distance) - 1.0)),
+                              ColorRole::Context, row_config, left);
+    }
+}
+// Draws one whole frame of lyrics for the song time t.
+Screen compose_frame(const Lyrics* lyrics, double t, const std::string& status, const Config& requested_config,
+                     TermSize size, VisualState& visual, Clock::time_point now) {
+    Config config = requested_config;
+    if (config.view == "compact") config.big_font = false;
+    Screen screen(size.cols, size.rows);
+    if (!lyrics || lyrics->lines.empty()) {
+        visual.active_lane_for_line.clear();
+        visual.lyrics_key.clear();
+        visual.waiting = false;
+        visual.burst_line = -1;
+        visual.bursting = false;
+        draw_centered_row(screen, std::max(1, size.rows / 2), status.empty() ? "Waiting for lyrics…" : status, 0.76,
+                          ColorRole::Status, config);
+        return screen;
+    }
+    if (config.view == "list") {
+        visual.waiting = false;
+        visual.bursting = false;
+        draw_list_view(screen, *lyrics, t, config, visual, now);
+        return screen;
+    }
+    visual.list_animating = false;
+    if (config.waiting_animation && focus_line_index(*lyrics, t) < 0) {
+        if (auto gap = waiting_gap_at(*lyrics, t, config.waiting_min_gap)) {
+            const auto& key = visual_lyrics_key(*lyrics);
+            if (!visual.waiting || visual.lyrics_key != key || visual.waiting_next != gap->next ||
+                visual.waiting_start != gap->start) {
+                visual.waiting_since = now;
+                visual.waiting_intro = std::max(0.0, t - gap->start);
+                visual.waiting_next = gap->next;
+                visual.waiting_start = gap->start;
+            }
+            visual.waiting = true;
+            visual.lyrics_key = key;
+            visual.burst_line = -1;
+            visual.bursting = false;
+            visual.active_lane_for_line.clear();
+            auto seq = primary_visible_indices(*lyrics);
+            int prev_pos = -1, next_pos = -1;
+            for (size_t i = 0; i < seq.size(); ++i) {
+                if (seq[i] == gap->previous) prev_pos = static_cast<int>(i);
+                if (seq[i] == gap->next) next_pos = static_cast<int>(i);
+            }
+            int available_before = prev_pos >= 0 ? prev_pos + 1 : 0;
+            int available_after = next_pos >= 0 ? static_cast<int>(seq.size()) - next_pos : 0;
+            int wait_height = std::max(1, config.waiting_bounce_rows + 1);
+            ContextPlan plan =
+                make_context_plan(size.rows, wait_height, 0, 0, available_before, available_after, config);
+            int wait_top = plan.focus_top;
+            int center = wait_top + config.waiting_bounce_rows;
+            draw_wait_context(screen, *lyrics, *gap, wait_top, wait_height, plan, config);
+            draw_waiting_dots(screen, center,
+                              visual.waiting_intro +
+                                  std::max(0.0, std::chrono::duration<double>(now - visual.waiting_since).count()),
+                              config);
+            return screen;
+        }
+    }
+    visual.waiting = false;
+    visual.bursting = false;
+    int idx = display_focus_line_index(*lyrics, t, config.waiting_min_gap);
+    if (idx < 0) return screen;
+    const auto& focus = lyrics->lines[static_cast<size_t>(idx)];
+    if (visual.burst_line != idx || visual.lyrics_key != visual_lyrics_key(*lyrics)) {
+        visual.burst_line = idx;
+        visual.burst_intro = t - focus.start;
+        visual.burst_since = now;
+    }
+    const double burst_elapsed =
+        visual.burst_intro + std::max(0.0, std::chrono::duration<double>(now - visual.burst_since).count());
+    visual.bursting = config.waiting_animation && gap_before_line(*lyrics, idx, config.waiting_min_gap).has_value() &&
+                      burst_elapsed >= 0.0 && burst_elapsed < config.waiting_explode_seconds;
+    const Config focus_config = fitted_font_config(focus, config, size.cols, size.rows);
+    const auto focus_layout = big_font_layout(focus, focus_config, size.cols, size.rows);
+    const bool use_big_font = config.big_font && focus_layout.total_height > 0 &&
+                              visible_big_glyphs(focus_layout) == source_big_glyphs(focus);
+    Config plain_config = config;
+    plain_config.horizontal_padding = std::min(config.horizontal_padding, std::max(0, (size.cols - 1) / 4));
+    const auto plain_lines =
+        use_big_font ? std::vector<LyricLine>{} : wrapped_plain_focus(focus, plain_config, size.cols);
+    const int plain_height = std::min(std::max(1, size.rows - 2), static_cast<int>(plain_lines.size()));
+    const int actual_h = use_big_font ? focus_layout.total_height : std::max(1, plain_height);
+    std::set<int> excluded;
+    for (int a : active_line_indices(*lyrics, t))
+        excluded.insert(a);
+    excluded.insert(idx);
+    auto [before_indices, after_indices] = context_candidates(*lyrics, idx, excluded);
+    ContextPlan anchor = make_context_plan(size.rows, actual_h, 0, 0, static_cast<int>(before_indices.size()),
+                                           static_cast<int>(after_indices.size()), config);
+    const int focus_top = anchor.focus_top;
+    if (use_big_font)
+        draw_big_focus(screen, focus_top, focus, t, focus_config);
+    else if (!plain_lines.empty()) {
+        int first = 0;
+        if (static_cast<int>(plain_lines.size()) > plain_height && focus.end > focus.start)
+            first = static_cast<int>(
+                std::floor(std::clamp((t - focus.start) / (focus.end - focus.start), 0.0, 1.0) *
+                           static_cast<double>(plain_lines.size() - static_cast<size_t>(plain_height))));
+        for (int i = 0; i < plain_height; ++i)
+            draw_progressive_normal_row(screen, focus_top + i, plain_lines[static_cast<size_t>(first + i)], t,
+                                        config.focus_dim_alpha, 1.0, ColorRole::Focus, plain_config);
+    }
+    int upper_reserved = 0, lower_reserved = 0;
+    auto placements = plan_active_layers(*lyrics, idx, t, focus_top, actual_h, size.rows, config, visual,
+                                         upper_reserved, lower_reserved);
+    for (const auto& placement : placements) {
+        const auto& line = lyrics->lines[static_cast<size_t>(placement.index)];
+        const bool concurrent_primary = !line.is_background;
+        const double high = concurrent_primary ? config.concurrent_alpha : config.layer_alpha;
+        const double base = concurrent_primary ? std::max(config.focus_dim_alpha, high * 0.42) : high * 0.35;
+        Config layer_config = config;
+        layer_config.line_transition_style = config.layer_transition_style;
+        layer_config.line_transition_seconds = config.layer_transition_seconds;
+        Config particle_config = layer_config;
+        if (particle_config.line_transition_style == "explode") {
+            particle_config.line_transition_style = "burst";
+            particle_config.line_transition_columns = static_cast<int>(config.layer_explode_columns);
+            particle_config.line_transition_rows = static_cast<int>(config.layer_explode_rows);
+        }
+        draw_line_transition(screen, placement.row, line, t, particle_config);
+        draw_progressive_normal_row(screen, placement.row, line, t, base, high,
+                                    concurrent_primary ? ColorRole::Concurrent : ColorRole::BackgroundVocal,
+                                    layer_config);
+    }
+    ContextPlan context_plan =
+        make_context_plan(size.rows, actual_h, upper_reserved, lower_reserved, static_cast<int>(before_indices.size()),
+                          static_cast<int>(after_indices.size()), config, focus_top);
+    draw_context_around(screen, *lyrics, focus_top, actual_h, upper_reserved, lower_reserved, before_indices,
+                        after_indices, context_plan, config);
+    if (!gap_before_line(*lyrics, idx, config.waiting_min_gap))
+        draw_line_transition(screen, focus_top + actual_h / 2, focus, t, config);
+    draw_wait_explosion(screen, focus_top + actual_h / 2, *lyrics, idx, focus.start + burst_elapsed, config);
+    return screen;
+}
+Screen compose_loading_frame(const Config& config, TermSize size, Clock::time_point now) {
+    Screen screen(size.cols, size.rows);
+    Config loading_config = config;
+    loading_config.horizontal_padding = std::min(config.horizontal_padding, std::max(0, (size.cols - 15) / 2));
+    const std::string label =
+        utf8_clip_cells("Loading lyrics…", std::max(1, size.cols - loading_config.horizontal_padding * 2));
+    const int width = text_cell_width(label);
+    const int left = (size.cols - width) / 2 + 1;
+    const int height = std::min(3, size.rows);
+    const int top = (size.rows - height) / 2 + 1;
+    draw_centered_row(screen, top, label, 0.76, ColorRole::Status, loading_config);
+    const double phase =
+        std::fmod(std::chrono::duration<double>(now.time_since_epoch()).count(), config.waiting_dot_period) /
+        config.waiting_dot_period;
+    const int dots = std::min(3, (width + 1) / 2);
+    const int dots_left = left + (width - (dots * 2 - 1)) / 2;
+    for (int i = 0; i < dots && height > 1; ++i) {
+        const double alpha =
+            config.waiting_animation ? 0.30 + 0.65 * (std::sin(phase * 6.283185307179586 - i * 1.4) + 1.0) * 0.5 : 0.65;
+        draw_point(screen, top + height - 1, dots_left + i * 2, "•", alpha, config);
+    }
+    return screen;
+}
+Screen combine_transition_frames(const Screen& outgoing, const Screen& incoming, double progress,
+                                 const Config& config) {
+    Screen result = animate_window_frame(outgoing, progress, false, config);
+    const Screen overlay = animate_window_frame(incoming, progress, true, config);
+    for (int row = 1; row <= result.rows(); ++row)
+        for (int col = 1; col <= result.cols(); ++col) {
+            const Cell& cell = overlay.at(row, col);
+            if (!cell.continuation && (cell.glyph != " " || cell.style.has_bg) && !cell.glyph.empty())
+                result.put_brighter(row, col, cell.glyph, cell.style);
+        }
+    return result;
+}
+void render_plain_change(const Lyrics* lyrics, double t, int& last_index, const std::string& status) {
+    if (!lyrics || lyrics->lines.empty()) {
+        if (last_index != -999) {
+            std::cout << status << '\n' << std::flush;
+            last_index = -999;
+        }
+        return;
+    }
+    int idx = active_line_index(*lyrics, t);
+    if (idx >= 0 && idx != last_index) {
+        std::cout << lyrics->lines[static_cast<size_t>(idx)].text << '\n' << std::flush;
+        last_index = idx;
+    }
+}
+
+} // namespace cider
