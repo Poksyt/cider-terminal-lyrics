@@ -19,6 +19,17 @@ std::string string_from_any(const Json* obj, const std::vector<std::string>& key
     }
     return {};
 }
+// Some community lyrics have one word per line with indentation, so the text is full of newlines and spaces.
+// This squeezes every run of spaces into one and cuts them off both ends.
+std::string single_spaced(const std::string& text) {
+    std::string out;
+    for (char c : text) {
+        if (c == ' ' && (out.empty() || out.back() == ' ')) continue;
+        out += c;
+    }
+    if (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
 std::optional<Lyrics> parse_lyrics_payload(const std::string& body) {
     if (body.size() > 2 * 1024 * 1024) {
         g_http_error = "Lyrics payload exceeds 2 MiB";
@@ -66,7 +77,7 @@ std::optional<Lyrics> parse_lyrics_payload(const std::string& body) {
         LyricLine line;
         line.start = get_number(&item, "start", 0.0);
         line.end = get_number(&item, "end", 0.0);
-        line.text = terminal_text(get_string(&item, "text"));
+        line.text = single_spaced(terminal_text(get_string(&item, "text")));
         line.empty = get_bool(&item, "empty", line.text.empty());
         line.is_duet = get_bool(&item, "isDuet", false);
         line.is_background = get_bool(&item, "isBackground", false);
@@ -75,7 +86,7 @@ std::optional<Lyrics> parse_lyrics_payload(const std::string& body) {
             for (const Json& wi : words->items()) {
                 if (!wi.is_object()) continue;
                 WordTiming w;
-                w.text = terminal_text(string_from_any(&wi, {"text", "word", "value"}));
+                w.text = single_spaced(terminal_text(string_from_any(&wi, {"text", "word", "value"})));
                 auto s = number_from_any(&wi, {"start", "startTime", "begin"});
                 auto e = number_from_any(&wi, {"end", "endTime", "finish"});
                 if (s) w.start = *s;

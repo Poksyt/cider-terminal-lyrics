@@ -60,7 +60,8 @@ CellStyle style_for_alpha(double alpha, ColorRole role, const Config& config) {
 // Gives the letter that is being sung a glow in the accent colour.
 double karaoke_amount(const LyricLine& line, const TimedGlyph& glyph, double t, const Config& config) {
     if (config.karaoke_glow <= 0.0 || !config.letter_by_letter || line.glyphs_are_uniform) return 0.0;
-    const double since = t - glyph.onset, hold = std::max(0.08, glyph.duration);
+    // The glow is a short pulse. On a long held word it used to stay on for the whole word, so letters blinked.
+    const double since = t - glyph.onset, hold = std::clamp(glyph.duration, 0.08, 0.25);
     if (since < 0.0) return 0.0;
     return config.karaoke_glow * smootherstep(since / 0.10) *
            (1.0 - smootherstep((since - hold) / config.karaoke_glow_fade_seconds));
@@ -68,7 +69,12 @@ double karaoke_amount(const LyricLine& line, const TimedGlyph& glyph, double t, 
 CellStyle glow_style(CellStyle s, double amount, const Config& config) {
     if (amount <= 0.004) return s;
     const double level = std::max({s.r, s.g, s.b}) / 255.0;
-    const Rgb glow = mix_rgb(accent_rgb(config), {255, 255, 255}, 0.35);
+    // Make the accent as bright as it can be first, so the glow never makes a letter look darker.
+    const Rgb accent = accent_rgb(config);
+    const double boost = 255.0 / std::max({1, accent[0], accent[1], accent[2]});
+    const Rgb bright{static_cast<int>(accent[0] * boost), static_cast<int>(accent[1] * boost),
+                     static_cast<int>(accent[2] * boost)};
+    const Rgb glow = mix_rgb(bright, {255, 255, 255}, 0.35);
     const Rgb out = mix_rgb(
         {s.r, s.g, s.b},
         {static_cast<int>(glow[0] * level), static_cast<int>(glow[1] * level), static_cast<int>(glow[2] * level)},
