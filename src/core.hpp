@@ -68,7 +68,10 @@ X(bool,show_sidebar,true,0,0,"Modern look: track info panel on the left","",fals
 X(bool,show_visualizer,true,0,0,"Modern look: audio visualizer in the sidebar","",false) \
 X(std::string,visualizer_source,"cider",0,0,"cider listens to Cider only (Windows 10 2004+); system listens to everything on the default output. Linux always uses the PulseAudio/PipeWire monitor via parec","cider|system",false) \
 X(std::string,album_art,"auto",0,0,"Modern look: cover art. auto picks kitty (kitty, WezTerm, Ghostty), sixel (Windows Terminal) or half-block pixels; sixel and blocks need Windows","auto|kitty|sixel|blocks|off",false) \
+X(std::string,art_transition_style,"match",0,0,"How the album cover changes; match uses song_transition_style","match|none|fade|explode|grow|swipe_left|swipe_right|slide_left|slide_right|slide_up|slide_down|dissolve|ripple|curtain",false) \
+X(double,art_transition_seconds,1.25,0.1,5.0,"How long the album cover takes to change","",false) \
 X(bool,show_key_hints,true,0,0,"Modern look: key hints at the bottom","",false) \
+X(bool,cider_branding,true,0,0,"Show the word Cider in the header and messages; off just says Lyrics","",false) \
 X(int,seek_seconds,5,1,60,"Left and right arrow seek step","",false) \
 X(int,accent_r,140,0,255,"Accent color for the frame, highlight bar and glow","",false) \
 X(int,accent_g,92,0,255,"","",false) \

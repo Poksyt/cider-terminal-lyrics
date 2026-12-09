@@ -92,6 +92,33 @@ std::string selected_song_style(const Config& config) {
     return style;
 }
 // Fades a whole frame in or out for the song change animation.
+// How far a song change has reached one spot (nx, ny go from 0 to 1). Used for the lyrics and the album cover.
+double song_transition_coverage(const std::string& style, double p, double nx, double ny, int row, int col) {
+    double coverage = p;
+    if (style == "explode" || style == "grow" || style == "ripple" || style == "curtain") {
+        const double threshold = style == "curtain" ? std::abs(nx - 0.5) * 2.0
+                                 : style == "grow"
+                                     ? std::max(std::abs(nx - 0.5) * 2.0, std::abs(ny - 0.5) * 2.0)
+                                     : std::min(1.0, std::hypot(nx - 0.5, ny - 0.5) * 1.45);
+        coverage = smoothstep((p * 1.10 - threshold) / 0.10);
+    } else if (style == "swipe_left" || style == "slide_left")
+        coverage = smoothstep((p * 1.08 - nx) / 0.08);
+    else if (style == "swipe_right" || style == "slide_right")
+        coverage = smoothstep((p * 1.08 - (1.0 - nx)) / 0.08);
+    else if (style == "slide_up")
+        coverage = smoothstep((p * 1.08 - ny) / 0.08);
+    else if (style == "slide_down")
+        coverage = smoothstep((p * 1.08 - (1.0 - ny)) / 0.08);
+    else if (style == "dissolve") {
+        std::uint32_t hash =
+            static_cast<std::uint32_t>(row) * 73856093u ^ static_cast<std::uint32_t>(col) * 19349663u;
+        hash ^= hash >> 13;
+        hash *= 1274126177u;
+        hash ^= hash >> 16;
+        coverage = smoothstep((p * 1.12 - (hash & 65535u) / 65535.0) / 0.12);
+    }
+    return std::clamp(coverage, 0.0, 1.0);
+}
 Screen animate_window_frame(const Screen& source, double progress, bool incoming, const Config& config) {
     Screen result(source.cols(), source.rows());
     const double p = transition_ease(std::clamp(progress, 0.0, 1.0), "ease_out_cubic");
@@ -105,30 +132,8 @@ Screen animate_window_frame(const Screen& source, double progress, bool incoming
             const Cell& cell = source.at(row, col);
             if (cell.glyph.empty() || (cell.glyph == " " && !cell.style.has_bg) || cell.continuation) continue;
             const double nx = (col - 0.5) / source.cols(), ny = (row - 0.5) / source.rows();
-            double coverage = p;
-            if (style == "explode" || style == "grow" || style == "ripple" || style == "curtain") {
-                const double threshold = style == "curtain" ? std::abs(nx - 0.5) * 2.0
-                                         : style == "grow"
-                                             ? std::max(std::abs(nx - 0.5) * 2.0, std::abs(ny - 0.5) * 2.0)
-                                             : std::min(1.0, std::hypot(nx - 0.5, ny - 0.5) * 1.45);
-                coverage = smoothstep((p * 1.10 - threshold) / 0.10);
-            } else if (style == "swipe_left" || style == "slide_left")
-                coverage = smoothstep((p * 1.08 - nx) / 0.08);
-            else if (style == "swipe_right" || style == "slide_right")
-                coverage = smoothstep((p * 1.08 - (1.0 - nx)) / 0.08);
-            else if (style == "slide_up")
-                coverage = smoothstep((p * 1.08 - ny) / 0.08);
-            else if (style == "slide_down")
-                coverage = smoothstep((p * 1.08 - (1.0 - ny)) / 0.08);
-            else if (style == "dissolve") {
-                std::uint32_t hash =
-                    static_cast<std::uint32_t>(row) * 73856093u ^ static_cast<std::uint32_t>(col) * 19349663u;
-                hash ^= hash >> 13;
-                hash *= 1274126177u;
-                hash ^= hash >> 16;
-                coverage = smoothstep((p * 1.12 - (hash & 65535u) / 65535.0) / 0.12);
-            }
-            coverage = std::clamp(coverage * 0.80 + p * 0.20, 0.0, 1.0);
+            // The lyrics also get a soft overall fade on top, the album cover does not.
+            const double coverage = std::clamp(song_transition_coverage(style, p, nx, ny, row, col) * 0.80 + p * 0.20, 0.0, 1.0);
             const double strength = incoming ? coverage : 1.0 - coverage;
             if (strength < 0.025) continue;
             CellStyle shaded = cell.style;
@@ -175,7 +180,7 @@ void draw_centered_row(Screen& screen, int row, const std::string& text, double 
 }
 void draw_pause_indicator(Screen& screen, const Config& config) {
     const int padding = std::min(config.horizontal_padding, std::max(0, (screen.cols() - 1) / 2));
-    const std::string label = utf8_clip_cells("⏸ Paused", std::max(1, screen.cols() - padding));
+    const std::string label = utf8_clip_cells("⏸" "\xEF\xB8\x8E" " Paused", std::max(1, screen.cols() - padding));
     const int left = std::max(1, screen.cols() - padding - text_cell_width(label) + 1);
     const CellStyle style = style_for_alpha(0.90, ColorRole::Status, config);
     int col = left;
@@ -1192,7 +1197,7 @@ void draw_list_view(Screen& screen, const Lyrics& lyrics, double t, const Config
                                  text_cell_width(utf8_clip_cells(line.text, std::max(1, screen.cols() - pad * 2)))) /
                                         2 +
                                     1);
-            screen.put(row, std::max(1, text_left - 2), "▶", style_for_alpha(1.0, ColorRole::Focus, config));
+            screen.put(row, std::max(1, text_left - 2), "▶" "\xEF\xB8\x8E", style_for_alpha(1.0, ColorRole::Focus, config));
             const Rgb bar = mix_rgb(accent_rgb(config), base_rgb(config), 0.30);
             for (int col = std::max(1, pad); col <= std::min(screen.cols(), screen.cols() - pad + 1); ++col)
                 screen.at(row, col).style = with_bg(screen.at(row, col).style, bar);
@@ -1235,8 +1240,6 @@ Screen compose_frame(const Lyrics* lyrics, double t, const std::string& status, 
             const auto& key = visual_lyrics_key(*lyrics);
             if (!visual.waiting || visual.lyrics_key != key || visual.waiting_next != gap->next ||
                 visual.waiting_start != gap->start) {
-                visual.waiting_since = now;
-                visual.waiting_intro = std::max(0.0, t - gap->start);
                 visual.waiting_next = gap->next;
                 visual.waiting_start = gap->start;
             }
@@ -1259,10 +1262,8 @@ Screen compose_frame(const Lyrics* lyrics, double t, const std::string& status, 
             int wait_top = plan.focus_top;
             int center = wait_top + config.waiting_bounce_rows;
             draw_wait_context(screen, *lyrics, *gap, wait_top, wait_height, plan, config);
-            draw_waiting_dots(screen, center,
-                              visual.waiting_intro +
-                                  std::max(0.0, std::chrono::duration<double>(now - visual.waiting_since).count()),
-                              config);
+            // Song time instead of the wall clock, so the dots stop when the song is paused.
+            draw_waiting_dots(screen, center, std::max(0.0, t - gap->start), config);
             return screen;
         }
     }

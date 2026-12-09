@@ -147,7 +147,12 @@ int run_frontend(int argc, char** argv) {
     bool kitty_placed = false;
     std::vector<float> spectrum_levels;
     std::string art_url;
-    std::shared_ptr<const ArtImage> art;
+    std::shared_ptr<const ArtImage> art, art_from, art_mix; // the cover, the one it replaces, and the mix of both
+    Clock::time_point art_changed_at{};
+    int art_step = -1;
+    std::string image_place;
+    Rect last_art_rect{0, 0, 0, 0};
+    std::future<std::string> art_frame; // the next step of a sixel or kitty cover change, made on another thread
     std::vector<std::pair<std::string, std::future<std::shared_ptr<const ArtImage>>>>
         art_jobs; // jobs for older songs just get thrown away when they finish
     auto show_toast = [&](const std::string& text) {
@@ -181,7 +186,8 @@ int run_frontend(int argc, char** argv) {
     };
     auto send = [&](const std::string& path, const std::string& body, const std::string& label) {
         const ApiEndpoint endpoint{config.api_host, config.api_port, config.connect_timeout_ms};
-        actions.push_back(std::async(std::launch::async, [&shared, path, body, endpoint, token = config.apptoken] {
+        actions.push_back(std::async(std::launch::async, [&shared, path, body, endpoint, token = config.apptoken,
+                                                          name = std::string(config.cider_branding ? "Cider" : "")] {
             g_request_endpoint = endpoint;
             auto response =
                 http_request("POST", path, token, body.empty() ? "{}" : body); // Cider rejects empty JSON bodies
@@ -190,9 +196,9 @@ int run_frontend(int argc, char** argv) {
                 shared.poll_now = true;
             }
             shared.cv.notify_all();
-            if (!response) return std::string("Cider did not respond");
-            return response->status >= 200 && response->status < 300 ? std::string()
-                                                                     : "Cider: " + api_error_message(*response);
+            if (!response) return name.empty() ? std::string("No response") : name + " did not respond";
+            if (response->status >= 200 && response->status < 300) return std::string();
+            return name.empty() ? api_error_message(*response) : name + ": " + api_error_message(*response);
         }));
         show_toast(label);
     };
@@ -407,8 +413,7 @@ int run_frontend(int argc, char** argv) {
         const std::array<double, 2> transport{playback.duration, playback.rate};
         const bool sidebar = terminal.ansi() && modern_look(config, size) && sidebar_width(config, size) > 0;
         if (sidebar && playback.artwork_url != art_url) {
-            art_url = playback.artwork_url;
-            art.reset();
+            art_url = playback.artwork_url; // the old cover stays up until the new one is ready to transition in
             if (!art_url.empty()) art_jobs.emplace_back(art_url, std::async(std::launch::async, load_art, art_url));
         }
         for (auto it = art_jobs.begin(); it != art_jobs.end();) {
@@ -418,11 +423,44 @@ int run_frontend(int argc, char** argv) {
             }
             auto image = it->second.get();
             if (it->first == art_url) {
+                art_from = art;
                 art = std::move(image);
+                art_changed_at = now;
+                art_step = -1;
                 render_dirty = true;
             }
             it = art_jobs.erase(it);
         }
+        // While the cover changes, show a mix of the old and new one, rebuilt about 30 times a second.
+        const double art_seconds = config.art_transition_seconds;
+        const double art_progress = std::chrono::duration<double>(now - art_changed_at).count() / art_seconds;
+        const bool art_changing = art && art_progress < 1.0;
+        const std::string art_mode = effective_art_mode(config);
+        const bool picture_mode = art_mode == "sixel" || art_mode == "kitty";
+        if (art_changing) {
+            const int step = static_cast<int>(art_progress * art_seconds * 30.0);
+            if (!picture_mode && step != art_step) {
+                art_step = step;
+                art_mix = blend_art(art_from.get(), *art, art_progress, config);
+            } else if (picture_mode && step != art_step && !art_frame.valid() && last_art_rect.rows > 0) {
+                // Making a sixel or kitty picture takes a few milliseconds, so do it on another thread and
+                // let the lyrics keep moving.
+                art_step = step;
+                art_frame = std::async(std::launch::async, [from = art_from, to = art, progress = art_progress,
+                                                            config, art_mode, rect = last_art_rect] {
+                    const auto mix = blend_art(from.get(), *to, progress, config);
+                    const ArtImage& image = mix ? *mix : *to;
+                    return art_mode == "kitty" ? kitty_place(image, rect.cols, rect.rows)
+                                               : sixel_encode(image, rect.cols * 10, rect.rows * 20);
+                });
+            }
+        } else {
+            art_mix.reset();
+            art_from.reset();
+            if (art_frame.valid() && art_frame.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+                art_frame.get(); // a step that finished after the change was over
+        }
+        const ArtImage* shown_art = art_changing && art_mix ? art_mix.get() : art.get();
         if (sidebar && config.show_visualizer && (!spectrum || spectrum_source != config.visualizer_source)) {
             spectrum.reset();
             spectrum_source = config.visualizer_source;
@@ -432,7 +470,7 @@ int run_frontend(int argc, char** argv) {
         const bool bars_moving =
             sidebar && config.show_visualizer &&
             std::any_of(spectrum_levels.begin(), spectrum_levels.end(), [](float v) { return v > 0.01f; });
-        const bool ui_animating = bars_moving || visual_state.list_animating ||
+        const bool ui_animating = bars_moving || art_changing || visual_state.list_animating ||
                                   now < toast_until + std::chrono::milliseconds(100) ||
                                   now < visual_state.manual_until + std::chrono::milliseconds(100);
         const bool animated = terminal.ansi() && (song_window.animated(lyrics.get(), t, config) || ui_animating);
@@ -458,16 +496,17 @@ int run_frontend(int argc, char** argv) {
             const Rect area = content_rect(config, size);
             Screen frame = song_window.render(generation, lyrics.get(), t, playback, status, config,
                                               {area.cols, area.rows}, visual_state, now, position);
-            const std::string lost = playback.error_message.empty() ? "Reconnecting to Cider…" : playback.error_message;
+            const std::string lost = !playback.error_message.empty() ? playback.error_message
+                                     : config.cider_branding ? "Reconnecting to Cider…"
+                                                             : "Reconnecting…";
             const std::string active_toast = now < toast_until          ? toast
                                              : playback.connection_lost ? lost
                                                                         : std::string();
-            const std::string art_mode = effective_art_mode(config);
             Rect art_rect{0, 0, 0, 0};
             if (modern_look(config, size)) {
                 const Screen content = std::move(frame);
                 frame = Screen(size.cols, size.rows);
-                draw_modern_chrome(frame, content, area, playback, position, active_toast, art.get(), art_mode,
+                draw_modern_chrome(frame, content, area, playback, position, active_toast, shown_art, art_mode,
                                    art_rect, spectrum_levels, config);
             } else {
                 if (playback.state == "paused") draw_pause_indicator(frame, config);
@@ -482,17 +521,25 @@ int run_frontend(int argc, char** argv) {
             else if (help_open)
                 draw_help(frame, overlay_bounds, config);
             const bool show_image = art_rect.rows > 0;
-            std::ostringstream key;
-            if (show_image)
-                key << art_mode << ':' << art.get() << ':' << art_rect.top << ',' << art_rect.left << ','
-                    << art_rect.rows << ',' << art_rect.cols;
-            // A sixel picture only goes away when the cells under it get redrawn, so redraw the whole screen once.
-            if (!image_key.empty() && key.str() != image_key && !kitty_placed) presenter.invalidate();
+            std::ostringstream place, key;
+            if (show_image) {
+                place << art_mode << ':' << art_rect.top << ',' << art_rect.left << ',' << art_rect.rows << ','
+                      << art_rect.cols;
+                key << place.str() << ':' << shown_art;
+            }
+            // A sixel picture only goes away when the cells under it get redrawn, so redraw the whole screen once
+            // when it hides or moves. A new picture in the same spot simply covers the old one.
+            if (!image_place.empty() && place.str() != image_place && !kitty_placed) presenter.invalidate();
+            image_place = place.str();
+            last_art_rect = art_rect;
+            // During a sixel or kitty cover change the frames come from the art_frame thread instead.
+            const bool cover_changing = picture_mode && art_changing;
             const bool redraw_image =
-                show_image && (key.str() != image_key ||
-                               presenter.changed_in(frame, art_rect.top, art_rect.left, art_rect.rows, art_rect.cols));
+                !cover_changing && show_image &&
+                (key.str() != image_key ||
+                 presenter.changed_in(frame, art_rect.top, art_rect.left, art_rect.rows, art_rect.cols));
             // kitty pictures stay on top of the text, so remove the old one before it moves or something covers it.
-            if (kitty_placed && (key.str() != image_key || redraw_image)) {
+            if (!cover_changing && kitty_placed && (key.str() != image_key || redraw_image)) {
                 std::cout << kitty_delete();
                 kitty_placed = false;
             }
@@ -500,14 +547,26 @@ int run_frontend(int argc, char** argv) {
             if (redraw_image) {
                 if (key.str() != image_payload_key) {
                     // Windows Terminal always counts one cell as 10x20 sixel pixels, no matter what font size you use.
-                    image_payload = art_mode == "kitty" ? kitty_place(art->png, art_rect.cols, art_rect.rows)
-                                                        : sixel_encode(*art, art_rect.cols * 10, art_rect.rows * 20);
+                    image_payload = art_mode == "kitty"
+                                        ? kitty_place(*shown_art, art_rect.cols, art_rect.rows)
+                                        : sixel_encode(*shown_art, art_rect.cols * 10, art_rect.rows * 20);
                     image_payload_key = key.str();
                 }
                 std::cout << "\x1b[" << art_rect.top << ';' << art_rect.left << 'H' << image_payload << std::flush;
                 kitty_placed = art_mode == "kitty";
             }
-            image_key = key.str();
+            if (cover_changing) {
+                if (show_image && art_frame.valid() &&
+                    art_frame.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                    const std::string step = art_frame.get();
+                    if (kitty_placed) std::cout << kitty_delete();
+                    std::cout << "\x1b[" << art_rect.top << ';' << art_rect.left << 'H' << step << std::flush;
+                    kitty_placed = art_mode == "kitty";
+                }
+                image_key = "changing"; // so the full quality cover gets drawn as soon as the change is over
+            } else {
+                image_key = key.str();
+            }
         } else {
             static std::string last_plain_track, last_plain_status, last_plain_error;
             static bool was_paused = false;
@@ -523,8 +582,8 @@ int run_frontend(int argc, char** argv) {
                 plain_last_index = -1000;
                 last_plain_track = track;
             }
-            if (playback.state == "paused" && !was_paused) std::cout << "⏸ Paused\n" << std::flush;
-            if (playback.state == "playing" && was_paused) std::cout << "▶ Playing\n" << std::flush;
+            if (playback.state == "paused" && !was_paused) std::cout << "⏸" "\xEF\xB8\x8E" " Paused\n" << std::flush;
+            if (playback.state == "playing" && was_paused) std::cout << "▶" "\xEF\xB8\x8E" " Playing\n" << std::flush;
             was_paused = playback.state == "paused";
             if (!playback.transition_pending && playback.time_coherent)
                 render_plain_change(lyrics.get(), t, plain_last_index, status);

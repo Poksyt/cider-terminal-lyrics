@@ -1,5 +1,6 @@
 // Sound capture and FFT for the visualizer, plus downloading and drawing the album cover.
 #include "media.hpp"
+#include "render.hpp"
 #include <complex>
 #ifdef _WIN32
 #include <mmdeviceapi.h>
@@ -498,12 +499,19 @@ std::string base64(const std::string& in) {
 }
 constexpr const char* kKittyImageId = "7331";
 // The kitty picture protocol (kitty, WezTerm, Ghostty). The terminal reads the PNG itself and fits it into the cells.
-std::string kitty_place(const std::string& png, int cols, int rows) {
-    const std::string data = base64(png);
+std::string kitty_place(const ArtImage& art, int cols, int rows) {
+    // Sends the PNG when we have it, otherwise the raw pixels (a cover in the middle of a transition has no PNG).
+    std::string raw, format = "f=100";
+    if (art.png.empty()) {
+        for (const Rgb& p : art.pixels)
+            raw += {static_cast<char>(p[0]), static_cast<char>(p[1]), static_cast<char>(p[2])};
+        format = "f=24,s=" + std::to_string(art.width) + ",v=" + std::to_string(art.height);
+    }
+    const std::string data = base64(art.png.empty() ? raw : art.png);
     std::string out;
     for (size_t i = 0; i < data.size(); i += 4096) {
         const char* more = i + 4096 < data.size() ? "1" : "0";
-        out += i == 0 ? std::string("\x1b_Ga=T,f=100,q=2,C=1,i=") + kKittyImageId + ",c=" + std::to_string(cols) +
+        out += i == 0 ? "\x1b_Ga=T," + format + ",q=2,C=1,i=" + kKittyImageId + ",c=" + std::to_string(cols) +
                             ",r=" + std::to_string(rows) + ",m=" + more
                       : std::string("\x1b_Gm=") + more;
         out += ';' + data.substr(i, 4096) + "\x1b\\";
@@ -540,7 +548,33 @@ std::string effective_art_mode(const Config& config) {
     return "blocks";
 }
 bool art_usable(const ArtImage* art, const std::string& mode) {
-    return art && (mode == "kitty" ? !art->png.empty() : mode != "off" && !art->pixels.empty());
+    return art && (mode == "kitty" ? !art->png.empty() || !art->pixels.empty() : mode != "off" && !art->pixels.empty());
+}
+// One step of the cover changing: mixes the old cover (or the background) into the new one using the song
+// transition style. Returns null when there is nothing to animate.
+// shortcut: needs decoded pixels, so on Linux/macOS (kitty with PNG only) the cover just swaps, upgrade with a PNG decoder.
+std::shared_ptr<const ArtImage> blend_art(const ArtImage* from, const ArtImage& to, double progress,
+                                          const Config& config) {
+    const std::string style =
+        config.art_transition_style == "match" ? selected_song_style(config) : config.art_transition_style;
+    if (style == "none" || to.pixels.empty() || (from && from->pixels.empty())) return nullptr;
+    // Same size as the new cover, so the last step is exactly the final picture and nothing jumps at the end.
+    const int w = to.width, h = to.height;
+    const double p = transition_ease(std::clamp(progress, 0.0, 1.0), "ease_out_cubic");
+    const Rgb background = base_rgb(config);
+    auto out = std::make_shared<ArtImage>();
+    out->width = w;
+    out->height = h;
+    out->pixels.reserve(to.pixels.size());
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const double coverage = song_transition_coverage(style, p, (x + 0.5) / w, (y + 0.5) / h, y + 1, x + 1);
+            const Rgb old = from ? from->pixels[static_cast<size_t>(y * from->height / h * from->width +
+                                                                    x * from->width / w)]
+                                 : background;
+            out->pixels.push_back(mix_rgb(old, to.pixels[static_cast<size_t>(y * w + x)], coverage));
+        }
+    return out;
 }
 
 } // namespace cider

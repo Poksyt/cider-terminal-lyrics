@@ -15,6 +15,7 @@ void draw_centered_row(Screen& screen, int row, const std::string& text, double 
                        const Config& config, int left = 0);
 void draw_pause_indicator(Screen& screen, const Config& config);
 std::string selected_song_style(const Config& config);
+double song_transition_coverage(const std::string& style, double p, double nx, double ny, int row, int col);
 
 struct GapInfo {
     int previous = -1;
@@ -31,8 +32,6 @@ struct VisualState {
     bool waiting = false;
     int waiting_next = -1;
     double waiting_start = 0.0;
-    double waiting_intro = 0.0;
-    Clock::time_point waiting_since{};
     int burst_line = -1;
     bool bursting = false;
     double burst_intro = 0.0;

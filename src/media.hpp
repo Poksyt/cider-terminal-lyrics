@@ -66,10 +66,12 @@ struct ArtImage {
 std::shared_ptr<const ArtImage> load_art(const std::string& url);
 void draw_art(Screen& screen, int top, int left, int cols, int rows, const ArtImage& art);
 std::string sixel_encode(const ArtImage& art, int width, int height);
-std::string kitty_place(const std::string& png, int cols, int rows);
+std::string kitty_place(const ArtImage& art, int cols, int rows);
 std::string kitty_delete();
 std::string env_value(const char* name);
 std::string effective_art_mode(const Config& config);
 bool art_usable(const ArtImage* art, const std::string& mode);
+std::shared_ptr<const ArtImage> blend_art(const ArtImage* from, const ArtImage& to, double progress,
+                                          const Config& config);
 
 } // namespace cider

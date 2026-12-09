@@ -92,15 +92,16 @@ void draw_modern_chrome(Screen& screen, const Screen& content, const Rect& area,
             screen.put(y, divider, "│", line);
         screen.put(config.show_key_hints ? H - 2 : H, divider, "┴", line);
     }
+    // "\xEF\xB8\x8E" asks the terminal for the plain text symbol instead of a colour emoji.
     const std::string state = playback.connection_lost      ? "⟳ Reconnecting"
-                              : playback.state == "playing" ? "▶ Playing"
-                              : playback.state == "paused"  ? "⏸ Paused"
+                              : playback.state == "playing" ? "▶" "\xEF\xB8\x8E" " Playing"
+                              : playback.state == "paused"  ? "⏸" "\xEF\xB8\x8E" " Paused"
                                                             : "■ Stopped";
     const int state_w = text_cell_width(state), toast_w = std::min(text_cell_width(toast), W / 3);
     int col = draw_text(screen, 2, 3, "♫ ", accent_bold, 2);
     const std::string heading =
         sw || playback.name.empty()
-            ? "Cider Lyrics"
+            ? (config.cider_branding ? "Cider Lyrics" : "Lyrics")
             : terminal_text(playback.name + (playback.artist.empty() ? "" : " — " + playback.artist));
     draw_text(screen, 2, col, heading, text, toast.empty() ? W - state_w - col - 4 : (W - toast_w) / 2 - col - 1);
     if (!toast.empty()) draw_text(screen, 2, (W - toast_w) / 2 + 1, toast, dim, toast_w);
@@ -260,6 +261,17 @@ void self_check_settings() {
     const auto loudest = std::max_element(db.begin(), db.end()) - db.begin();
     assert(loudest == static_cast<long>(48.0 * std::log(1000.0 / 40.0) / std::log(400.0)));
     (void)loudest;
+    // The cover blend starts as the old cover and ends as the new one.
+    ArtImage black, white;
+    black.width = black.height = white.width = white.height = 4;
+    black.pixels.assign(16, Rgb{0, 0, 0});
+    white.pixels.assign(16, Rgb{255, 255, 255});
+    Config fade;
+    fade.song_transition_style = "dissolve";
+    const auto start = blend_art(&black, white, 0.0, fade), end = blend_art(&black, white, 1.0, fade);
+    assert(start && start->pixels.front() == (Rgb{0, 0, 0}) && end->pixels.back() == (Rgb{255, 255, 255}));
+    (void)start;
+    (void)end;
 }
 void draw_settings(Screen& screen, const Rect& bounds, const SettingsMenu& menu, const Config& config) {
     if (menu.fields.empty()) return;
