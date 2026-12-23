@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(cider_terminal_lyrics VERSION 3.7.2 LANGUAGES CXX)
+project(cider_terminal_lyrics VERSION 1.1.0 LANGUAGES CXX)
 add_executable(cider-lyrics
     src/main.cpp
     src/app.cpp
